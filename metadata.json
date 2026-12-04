@@ -1,0 +1,6 @@
+{
+  "name": "Canopy Tag VR",
+  "description": "A WebXR and desktop Gorilla Tag-inspired 3D hand-locomotion and tag game set in a sunlit redwood canopy clearing.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

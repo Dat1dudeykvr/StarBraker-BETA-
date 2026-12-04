@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "StarBraker VR",
+  "short_name": "StarBraker",
+  "description": "VR-only Sunset Sakura Valley Infection Tag with hand locomotion for Meta Quest.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#0e1511",
+  "theme_color": "#0e1511",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

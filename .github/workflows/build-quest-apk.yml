@@ -1,0 +1,112 @@
+name: Build StarBraker Quest APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: 'Public HTTPS URL where StarBraker is deployed (no trailing slash)'
+        required: true
+        default: 'https://ais-pre-6h7t6lwwgozh72zo3ikica-582295732841.us-west1.run.app'
+      package_id:
+        description: 'Android Package Name for Meta Horizon Store'
+        required: true
+        default: 'com.starbraker.vr'
+      keystore_password:
+        description: 'Signing keystore password (save this safely for future store updates)'
+        required: true
+        default: 'starbraker-quest-beta'
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Meta Quest Bubblewrap CLI
+        run: npm install --global @meta-quest/bubblewrap-cli
+
+      - name: Generate Release Signing Keystore
+        run: |
+          mkdir -p quest-build
+          keytool -genkeypair -v \
+            -keystore quest-build/starbraker-release.keystore \
+            -alias starbraker \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "${{ inputs.keystore_password }}" \
+            -keypass "${{ inputs.keystore_password }}" \
+            -dname "CN=StarBraker VR, OU=Beta, O=StarBraker, L=Valley, ST=VR, C=US"
+          keytool -list -v \
+            -keystore quest-build/starbraker-release.keystore \
+            -alias starbraker \
+            -storepass "${{ inputs.keystore_password }}" | grep "SHA256:" > quest-build/sha256-fingerprint.txt
+
+      - name: Create twa-manifest.json and build APK
+        run: |
+          cd quest-build
+          HOST=$(echo "${{ inputs.app_url }}" | sed -E 's|https?://([^/]+).*|\1|')
+          cat > twa-manifest.json <<EOF
+          {
+            "packageId": "${{ inputs.package_id }}",
+            "host": "$HOST",
+            "name": "StarBraker VR",
+            "launcherName": "StarBraker",
+            "display": "standalone",
+            "themeColor": "#0E1511",
+            "themeColorDark": "#0E1511",
+            "navigationColor": "#0E1511",
+            "navigationColorDark": "#0E1511",
+            "backgroundColor": "#0E1511",
+            "enableNotifications": false,
+            "startUrl": "/",
+            "iconUrl": "${{ inputs.app_url }}/pwa-512x512.png",
+            "maskableIconUrl": "${{ inputs.app_url }}/pwa-512x512.png",
+            "splashScreenFadeOutDuration": 300,
+            "signingKey": {
+              "path": "./starbraker-release.keystore",
+              "alias": "starbraker"
+            },
+            "appVersionName": "1.0.0-beta",
+            "appVersionCode": 1,
+            "shortcuts": [],
+            "generatorApp": "bubblewrap-cli",
+            "webManifestUrl": "${{ inputs.app_url }}/manifest.webmanifest",
+            "fallbackType": "customtabs",
+            "features": {},
+            "alphaDependencies": {
+              "enabled": false
+            },
+            "enableSiteSettingsShortcut": false,
+            "isChromeOSOnly": false,
+            "isMetaQuest": true,
+            "fullScopeUrl": "${{ inputs.app_url }}/",
+            "minSdkVersion": 29,
+            "orientation": "landscape"
+          }
+          EOF
+          BUBBLEWRAP_KEYSTORE_PASSWORD="${{ inputs.keystore_password }}" \
+          BUBBLEWRAP_KEY_PASSWORD="${{ inputs.keystore_password }}" \
+          bubblewrap update --skipVersionUpgrade || true
+          BUBBLEWRAP_KEYSTORE_PASSWORD="${{ inputs.keystore_password }}" \
+          BUBBLEWRAP_KEY_PASSWORD="${{ inputs.keystore_password }}" \
+          bubblewrap build --metaquest --skipPwaValidation
+
+      - name: Upload Signed Quest Beta APK + Keystore
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarBraker-Quest-Beta-APK
+          path: |
+            quest-build/app-release-signed.apk
+            quest-build/starbraker-release.keystore
+            quest-build/sha256-fingerprint.txt
