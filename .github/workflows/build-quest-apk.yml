@@ -40,7 +40,13 @@ jobs:
             yes | sudo "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
             yes | sudo "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;34.0.0" "platform-tools" "platforms;android-34"
           fi
+          # Legacy Bubblewrap/Meta CLI checks for <sdk>/tools/bin/sdkmanager
+          if [ ! -e "$SDK_DIR/tools/bin/sdkmanager" ] && [ -d "$SDK_DIR/cmdline-tools/latest" ]; then
+            sudo ln -sfn "$SDK_DIR/cmdline-tools/latest" "$SDK_DIR/tools"
+          fi
           echo "ANDROID_SDK_PATH=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
 
       - name: Install Meta Quest Bubblewrap CLI
         run: npm install --global @meta-quest/bubblewrap-cli
@@ -54,8 +60,7 @@ jobs:
             "androidSdkPath": "$ANDROID_SDK_PATH"
           }
           EOF
-          bubblewrap updateConfig --jdkPath="$JAVA_HOME" --androidSdkPath="$ANDROID_SDK_PATH"
-          bubblewrap doctor || true
+          bubblewrap updateConfig --jdkPath="$JAVA_HOME" --androidSdkPath="$ANDROID_SDK_PATH" || true
 
       - name: Generate Release Signing Keystore
         run: |
@@ -117,12 +122,33 @@ jobs:
             "orientation": "landscape"
           }
           EOF
+
           BUBBLEWRAP_KEYSTORE_PASSWORD="${{ inputs.keystore_password }}" \
           BUBBLEWRAP_KEY_PASSWORD="${{ inputs.keystore_password }}" \
           bubblewrap update --skipVersionUpgrade
-          BUBBLEWRAP_KEYSTORE_PASSWORD="${{ inputs.keystore_password }}" \
-          BUBBLEWRAP_KEY_PASSWORD="${{ inputs.keystore_password }}" \
-          bubblewrap build --skipPwaValidation
+
+          if ! BUBBLEWRAP_KEYSTORE_PASSWORD="${{ inputs.keystore_password }}" \
+               BUBBLEWRAP_KEY_PASSWORD="${{ inputs.keystore_password }}" \
+               bubblewrap build --skipPwaValidation; then
+            echo "Bubblewrap build fallback: building and signing directly with Gradle + apksigner"
+            echo "sdk.dir=$ANDROID_SDK_PATH" > local.properties
+            chmod +x gradlew
+            ./gradlew assembleRelease --no-daemon
+            RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+            BUILD_TOOLS_DIR=$(ls -d "$ANDROID_SDK_PATH"/build-tools/* | sort -V | tail -n 1)
+            "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$RAW_APK" aligned.apk
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks "$KEYSTORE_ABS" \
+              --ks-key-alias starbraker \
+              --ks-pass "pass:${{ inputs.keystore_password }}" \
+              --key-pass "pass:${{ inputs.keystore_password }}" \
+              --out app-release-signed.apk \
+              aligned.apk
+          fi
+
+          ls -lh app-release-signed.apk
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_SDK_PATH"/build-tools/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS_DIR/apksigner" verify app-release-signed.apk
 
       - name: Upload Signed Quest Beta APK + Keystore
         uses: actions/upload-artifact@v4
