@@ -6,7 +6,7 @@ on:
       app_url:
         description: 'Public HTTPS URL where StarBraker is deployed (no trailing slash)'
         required: true
-        default: 'https://ais-pre-6h7t6lwwgozh72zo3ikica-582295732841.us-west1.run.app'
+        default: 'https://starbraker-beta.onrender.com'
       package_id:
         description: 'Android Package Name for Meta Horizon Store'
         required: true
@@ -31,11 +31,31 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Prepare Pre-Installed Android SDK
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "Using Android SDK at: $SDK_DIR"
+          SDKMANAGER=$(find "$SDK_DIR" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | sudo "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+            yes | sudo "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;34.0.0" "platform-tools" "platforms;android-34"
+          fi
+          echo "ANDROID_SDK_PATH=$SDK_DIR" >> "$GITHUB_ENV"
 
       - name: Install Meta Quest Bubblewrap CLI
         run: npm install --global @meta-quest/bubblewrap-cli
+
+      - name: Configure Bubblewrap JDK & Android SDK Paths
+        run: |
+          mkdir -p ~/.bubblewrap
+          cat <<EOF > ~/.bubblewrap/config.json
+          {
+            "jdkPath": "$JAVA_HOME",
+            "androidSdkPath": "$ANDROID_SDK_PATH"
+          }
+          EOF
+          bubblewrap updateConfig --jdkPath="$JAVA_HOME" --androidSdkPath="$ANDROID_SDK_PATH"
+          bubblewrap doctor || true
 
       - name: Generate Release Signing Keystore
         run: |
@@ -55,6 +75,7 @@ jobs:
       - name: Create twa-manifest.json and build APK
         run: |
           cd quest-build
+          KEYSTORE_ABS="$(pwd)/starbraker-release.keystore"
           HOST=$(echo "${{ inputs.app_url }}" | sed -E 's|https?://([^/]+).*|\1|')
           cat > twa-manifest.json <<EOF
           {
@@ -74,7 +95,7 @@ jobs:
             "maskableIconUrl": "${{ inputs.app_url }}/pwa-512x512.png",
             "splashScreenFadeOutDuration": 300,
             "signingKey": {
-              "path": "./starbraker-release.keystore",
+              "path": "$KEYSTORE_ABS",
               "alias": "starbraker"
             },
             "appVersionName": "1.0.0-beta",
@@ -90,6 +111,7 @@ jobs:
             "enableSiteSettingsShortcut": false,
             "isChromeOSOnly": false,
             "isMetaQuest": true,
+            "horizonOSAppMode": "immersive",
             "fullScopeUrl": "${{ inputs.app_url }}/",
             "minSdkVersion": 29,
             "orientation": "landscape"
@@ -97,10 +119,10 @@ jobs:
           EOF
           BUBBLEWRAP_KEYSTORE_PASSWORD="${{ inputs.keystore_password }}" \
           BUBBLEWRAP_KEY_PASSWORD="${{ inputs.keystore_password }}" \
-          bubblewrap update --skipVersionUpgrade || true
+          bubblewrap update --skipVersionUpgrade
           BUBBLEWRAP_KEYSTORE_PASSWORD="${{ inputs.keystore_password }}" \
           BUBBLEWRAP_KEY_PASSWORD="${{ inputs.keystore_password }}" \
-          bubblewrap build --metaquest --skipPwaValidation
+          bubblewrap build --skipPwaValidation
 
       - name: Upload Signed Quest Beta APK + Keystore
         uses: actions/upload-artifact@v4

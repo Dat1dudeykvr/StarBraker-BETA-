@@ -9,6 +9,7 @@
   "orientation": "landscape",
   "background_color": "#0e1511",
   "theme_color": "#0e1511",
+  "ovr_package_name": "com.starbraker.vr",
   "icons": [
     {
       "src": "/pwa-192x192.png",
