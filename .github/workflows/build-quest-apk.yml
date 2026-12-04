@@ -11,6 +11,14 @@ on:
         description: 'Android Package Name for Meta Horizon Store'
         required: true
         default: 'com.starbraker.vr'
+      version_name:
+        description: 'App Version Name shown on Meta Store (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+      version_code:
+        description: 'Integer Version Code (increase by 1 for each new upload)'
+        required: true
+        default: '1'
       keystore_password:
         description: 'Signing keystore password (save this safely for future store updates)'
         required: true
@@ -40,7 +48,6 @@ jobs:
             yes | sudo "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
             yes | sudo "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;34.0.0" "platform-tools" "platforms;android-34"
           fi
-          # Legacy Bubblewrap/Meta CLI checks for <sdk>/tools/bin/sdkmanager
           if [ ! -e "$SDK_DIR/tools/bin/sdkmanager" ] && [ -d "$SDK_DIR/cmdline-tools/latest" ]; then
             sudo ln -sfn "$SDK_DIR/cmdline-tools/latest" "$SDK_DIR/tools"
           fi
@@ -82,6 +89,8 @@ jobs:
           cd quest-build
           KEYSTORE_ABS="$(pwd)/starbraker-release.keystore"
           HOST=$(echo "${{ inputs.app_url }}" | sed -E 's|https?://([^/]+).*|\1|')
+          VNAME="${{ inputs.version_name }}"
+          VCODE="${{ inputs.version_code }}"
           cat > twa-manifest.json <<EOF
           {
             "packageId": "${{ inputs.package_id }}",
@@ -103,8 +112,9 @@ jobs:
               "path": "$KEYSTORE_ABS",
               "alias": "starbraker"
             },
-            "appVersionName": "1.0.0-beta",
-            "appVersionCode": 1,
+            "appVersion": "$VNAME",
+            "appVersionName": "$VNAME",
+            "appVersionCode": $VCODE,
             "shortcuts": [],
             "generatorApp": "bubblewrap-cli",
             "webManifestUrl": "${{ inputs.app_url }}/manifest.webmanifest",
@@ -125,30 +135,43 @@ jobs:
 
           BUBBLEWRAP_KEYSTORE_PASSWORD="${{ inputs.keystore_password }}" \
           BUBBLEWRAP_KEY_PASSWORD="${{ inputs.keystore_password }}" \
-          bubblewrap update --skipVersionUpgrade
+          bubblewrap update --appVersionName="$VNAME" --skipVersionUpgrade
 
-          if ! BUBBLEWRAP_KEYSTORE_PASSWORD="${{ inputs.keystore_password }}" \
-               BUBBLEWRAP_KEY_PASSWORD="${{ inputs.keystore_password }}" \
-               bubblewrap build --skipPwaValidation; then
-            echo "Bubblewrap build fallback: building and signing directly with Gradle + apksigner"
-            echo "sdk.dir=$ANDROID_SDK_PATH" > local.properties
-            chmod +x gradlew
-            ./gradlew assembleRelease --no-daemon
-            RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-            BUILD_TOOLS_DIR=$(ls -d "$ANDROID_SDK_PATH"/build-tools/* | sort -V | tail -n 1)
-            "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$RAW_APK" aligned.apk
-            "$BUILD_TOOLS_DIR/apksigner" sign \
-              --ks "$KEYSTORE_ABS" \
-              --ks-key-alias starbraker \
-              --ks-pass "pass:${{ inputs.keystore_password }}" \
-              --key-pass "pass:${{ inputs.keystore_password }}" \
-              --out app-release-signed.apk \
-              aligned.apk
+          # Ensure versionCode and versionName are explicitly set in app/build.gradle and AndroidManifest.xml
+          if [ -f app/build.gradle ]; then
+            sed -i -E "s/versionCode[[:space:]]+[0-9]+/versionCode $VCODE/g" app/build.gradle
+            if grep -q "versionName" app/build.gradle; then
+              sed -i -E "s/versionName[[:space:]]+(\"[^\"]*\"|'[^']*'|null)/versionName \"$VNAME\"/g" app/build.gradle
+            else
+              sed -i -E "s/(versionCode[[:space:]]+$VCODE)/\1\n        versionName \"$VNAME\"/" app/build.gradle
+            fi
+          fi
+          if [ -f app/src/main/AndroidManifest.xml ]; then
+            sed -i -E "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VNAME\"/g" app/src/main/AndroidManifest.xml
           fi
 
-          ls -lh app-release-signed.apk
+          # Build directly via Gradle + zipalign + apksigner so edited app/build.gradle versionName is preserved
+          echo "sdk.dir=$ANDROID_SDK_PATH" > local.properties
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+          RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
           BUILD_TOOLS_DIR=$(ls -d "$ANDROID_SDK_PATH"/build-tools/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$RAW_APK" aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks "$KEYSTORE_ABS" \
+            --ks-key-alias starbraker \
+            --ks-pass "pass:${{ inputs.keystore_password }}" \
+            --key-pass "pass:${{ inputs.keystore_password }}" \
+            --out app-release-signed.apk \
+            aligned.apk
+
           "$BUILD_TOOLS_DIR/apksigner" verify app-release-signed.apk
+          BADGING=$("$BUILD_TOOLS_DIR/aapt" dump badging app-release-signed.apk | head -n 3)
+          echo "$BADGING"
+          if ! echo "$BADGING" | grep -q "versionName='$VNAME'"; then
+            echo "ERROR: versionName missing from built APK!"
+            exit 1
+          fi
 
       - name: Upload Signed Quest Beta APK + Keystore
         uses: actions/upload-artifact@v4
