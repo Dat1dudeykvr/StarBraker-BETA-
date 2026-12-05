@@ -96,7 +96,6 @@ class SoundEngine {
     const now = this.ctx.currentTime;
     const vol = Math.max(0.08, Math.min(0.45, intensity * 0.36));
 
-    // Body thump oscillator
     const osc = this.ctx.createOscillator();
     const oscGain = this.ctx.createGain();
 
@@ -131,7 +130,6 @@ class SoundEngine {
       duration = 0.14;
       noiseFreq = 2900;
     } else {
-      // grass
       baseFreq = 110;
       endFreq = 44;
       duration = 0.09;
@@ -150,7 +148,6 @@ class SoundEngine {
     osc.start(now);
     osc.stop(now + duration + 0.01);
 
-    // Tactile slap transient noise
     if (this.noiseBuffer) {
       const noise = this.ctx.createBufferSource();
       noise.buffer = this.noiseBuffer;
@@ -194,6 +191,92 @@ class SoundEngine {
       osc.start(now + idx * 0.03);
       osc.stop(now + 0.3 + idx * 0.04);
     });
+  }
+
+  public playMonsterRoar() {
+    if (this.muted) return;
+    this.unlock();
+    if (!this.ctx || this.ctx.state !== 'running') return;
+
+    const now = this.ctx.currentTime;
+    // Deep terrifying sub-bass rumble + dissonant shriek overtones
+    [55, 73.4, 155, 218].forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = idx < 2 ? 'sawtooth' : 'square';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.015);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(28, freq * 0.36), now + 0.85);
+
+      gain.gain.setValueAtTime(idx < 2 ? 0.22 : 0.12, now + idx * 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.9);
+
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now + idx * 0.015);
+      osc.stop(now + 0.92);
+    });
+
+    // Harsh demonic exhale burst
+    if (this.noiseBuffer) {
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = this.noiseBuffer;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1150, now);
+      filter.frequency.exponentialRampToValueAtTime(360, now + 0.75);
+      filter.Q.value = 2.4;
+
+      const nGain = this.ctx.createGain();
+      nGain.gain.setValueAtTime(0.26, now);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.8);
+
+      noise.connect(filter);
+      filter.connect(nGain);
+      nGain.connect(this.ctx.destination);
+      noise.start(now, 0, 0.82);
+    }
+  }
+
+  public playButtonClick(accepted = true) {
+    if (this.muted) return;
+    this.unlock();
+    if (!this.ctx || this.ctx.state !== 'running') return;
+
+    const now = this.ctx.currentTime;
+    const freqs = accepted ? [520, 780] : [180, 140];
+    freqs.forEach((f, idx) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = accepted ? 'triangle' : 'square';
+      osc.frequency.setValueAtTime(f, now + idx * 0.055);
+      gain.gain.setValueAtTime(0.14, now + idx * 0.055);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18 + idx * 0.055);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now + idx * 0.055);
+      osc.stop(now + 0.22 + idx * 0.055);
+    });
+  }
+
+  public playFlashlightClick(on: boolean) {
+    if (this.muted) return;
+    this.unlock();
+    if (!this.ctx || this.ctx.state !== 'running') return;
+
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(on ? 1450 : 960, now);
+    osc.frequency.exponentialRampToValueAtTime(on ? 2100 : 520, now + 0.032);
+    gain.gain.setValueAtTime(0.14, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.038);
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.042);
   }
 
   public playCheckpoint(index: number) {

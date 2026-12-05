@@ -3,9 +3,11 @@ import {
   createGorillaRig,
   GorillaRig,
   poseGorillaArmToWorldTarget,
+  poseGorillaFlashlight,
   setGorillaAppearance,
+  setGorillaCosmetics,
 } from './gorillaRig';
-import { RemotePlayerSnapshot } from './types';
+import { RemotePlayerSnapshot, StarBadge, StarShirt } from './types';
 
 interface RemoteStarAvatar {
   id: string;
@@ -15,6 +17,8 @@ interface RemoteStarAvatar {
   micEnabled: boolean;
   speaking: boolean;
   localSpeaking: boolean;
+  shirt: StarShirt;
+  badge: StarBadge;
   rig: GorillaRig;
   labelSprite: THREE.Sprite;
   labelCanvas: HTMLCanvasElement;
@@ -28,6 +32,9 @@ interface RemoteStarAvatar {
   targetLeftHand: THREE.Vector3;
   currentRightHand: THREE.Vector3;
   targetRightHand: THREE.Vector3;
+  currentRightDir: THREE.Vector3;
+  targetRightDir: THREE.Vector3;
+  flashlightOn: boolean;
 }
 
 export class RemotePlayerManager {
@@ -63,10 +70,14 @@ export class RemotePlayerManager {
   }
 
   public addOrUpdate(snapshot: RemotePlayerSnapshot) {
+    const nextShirt: StarShirt = snapshot.shirt === 'beta_tester' ? 'beta_tester' : null;
+    const nextBadge: StarBadge = snapshot.badge === 'admin' ? 'admin' : null;
+
     let avatar = this.avatars.get(snapshot.id);
     if (!avatar) {
       const rig = createGorillaRig(snapshot.colorHex, {
         withPointLight: false,
+        withFlashlight: true,
         furTexture: this.furTexture,
       });
       rig.root.position.set(snapshot.pos.x, snapshot.pos.y, snapshot.pos.z);
@@ -96,6 +107,8 @@ export class RemotePlayerManager {
         micEnabled: Boolean(snapshot.micEnabled),
         speaking: Boolean(snapshot.speaking),
         localSpeaking: false,
+        shirt: nextShirt,
+        badge: nextBadge,
         rig,
         labelSprite,
         labelCanvas,
@@ -125,36 +138,66 @@ export class RemotePlayerManager {
           snapshot.rightHand.y,
           snapshot.rightHand.z,
         ),
+        currentRightDir: new THREE.Vector3(
+          snapshot.rightHandDir?.x ?? 0,
+          snapshot.rightHandDir?.y ?? 0,
+          snapshot.rightHandDir?.z ?? -1,
+        ).normalize(),
+        targetRightDir: new THREE.Vector3(
+          snapshot.rightHandDir?.x ?? 0,
+          snapshot.rightHandDir?.y ?? 0,
+          snapshot.rightHandDir?.z ?? -1,
+        ).normalize(),
+        flashlightOn: Boolean(snapshot.flashlightOn),
       };
 
       this.drawLabel(avatar);
       setGorillaAppearance(avatar.rig, avatar.colorHex, avatar.isLava);
+      setGorillaCosmetics(avatar.rig, avatar.shirt, avatar.badge);
       this.avatars.set(snapshot.id, avatar);
       return;
     }
 
     const appearanceChanged =
       avatar.colorHex !== snapshot.colorHex || avatar.isLava !== snapshot.isLava;
+    const cosmeticsChanged = avatar.shirt !== nextShirt || avatar.badge !== nextBadge;
     const nextMic = Boolean(snapshot.micEnabled);
     const nextSpeaking = Boolean(snapshot.speaking);
     const labelChanged =
       avatar.name !== snapshot.name ||
       avatar.isLava !== snapshot.isLava ||
       avatar.micEnabled !== nextMic ||
-      avatar.speaking !== nextSpeaking;
+      avatar.speaking !== nextSpeaking ||
+      avatar.badge !== nextBadge;
 
     avatar.name = snapshot.name;
     avatar.colorHex = snapshot.colorHex;
     avatar.isLava = snapshot.isLava;
     avatar.micEnabled = nextMic;
     avatar.speaking = nextSpeaking;
+    avatar.shirt = nextShirt;
+    avatar.badge = nextBadge;
     avatar.targetPos.set(snapshot.pos.x, snapshot.pos.y, snapshot.pos.z);
     avatar.targetYaw = snapshot.yaw;
     avatar.targetLeftHand.set(snapshot.leftHand.x, snapshot.leftHand.y, snapshot.leftHand.z);
     avatar.targetRightHand.set(snapshot.rightHand.x, snapshot.rightHand.y, snapshot.rightHand.z);
+    if (snapshot.rightHandDir) {
+      avatar.targetRightDir.set(
+        snapshot.rightHandDir.x,
+        snapshot.rightHandDir.y,
+        snapshot.rightHandDir.z,
+      );
+      if (avatar.targetRightDir.lengthSq() > 0.0001) {
+        avatar.targetRightDir.normalize();
+      }
+    }
+    avatar.flashlightOn = Boolean(snapshot.flashlightOn);
 
     if (appearanceChanged) {
       setGorillaAppearance(avatar.rig, avatar.colorHex, avatar.isLava);
+    }
+    if (cosmeticsChanged) {
+      setGorillaCosmetics(avatar.rig, avatar.shirt, avatar.badge);
     }
     if (labelChanged) {
       this.drawLabel(avatar);
@@ -168,21 +211,25 @@ export class RemotePlayerManager {
     const isTalking = avatar.localSpeaking || avatar.speaking;
     ctx.fillStyle = avatar.isLava ? 'rgba(154, 52, 18, 0.88)' : 'rgba(17, 24, 39, 0.82)';
     ctx.fillRect(10, 12, 236, 40);
-    ctx.strokeStyle = isTalking
-      ? '#34d399'
-      : avatar.isLava
-        ? '#fb923c'
-        : 'rgba(255,255,255,0.28)';
-    ctx.lineWidth = isTalking ? 3 : 2;
+    ctx.strokeStyle =
+      avatar.badge === 'admin'
+        ? '#ffffff'
+        : isTalking
+          ? '#34d399'
+          : avatar.isLava
+            ? '#fb923c'
+            : 'rgba(255,255,255,0.28)';
+    ctx.lineWidth = isTalking || avatar.badge === 'admin' ? 3 : 2;
     ctx.strokeRect(10, 12, 236, 40);
 
     ctx.fillStyle = isTalking ? '#a7f3d0' : avatar.isLava ? '#ffedd5' : '#f8fafc';
-    ctx.font = 'bold 20px sans-serif';
+    ctx.font = 'bold 19px sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    const adminTag = avatar.badge === 'admin' ? '[AdMiN] ' : '';
     const prefix = isTalking ? '((o)) ' : avatar.micEnabled ? 'MIC · ' : '';
     const suffix = avatar.isLava ? ' · LAVA' : '';
-    ctx.fillText(`${prefix}${avatar.name}${suffix}`, 128, 33);
+    ctx.fillText(`${adminTag}${prefix}${avatar.name}${suffix}`, 128, 33);
     avatar.labelTex.needsUpdate = true;
   }
 
@@ -229,11 +276,21 @@ export class RemotePlayerManager {
 
       avatar.currentLeftHand.lerp(avatar.targetLeftHand, alpha);
       avatar.currentRightHand.lerp(avatar.targetRightHand, alpha);
+      avatar.currentRightDir.lerp(avatar.targetRightDir, alpha);
+      if (avatar.currentRightDir.lengthSq() > 0.0001) {
+        avatar.currentRightDir.normalize();
+      }
 
       avatar.rig.root.position.copy(avatar.currentPos);
       avatar.rig.root.rotation.set(0, avatar.currentYaw, 0);
       poseGorillaArmToWorldTarget(avatar.rig, 'left', avatar.currentLeftHand);
       poseGorillaArmToWorldTarget(avatar.rig, 'right', avatar.currentRightHand);
+      poseGorillaFlashlight(
+        avatar.rig,
+        avatar.flashlightOn,
+        avatar.currentRightHand,
+        avatar.currentRightDir,
+      );
     }
   }
 }

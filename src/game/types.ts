@@ -1,12 +1,15 @@
 import * as THREE from 'three';
 
-export type GameMode = 'infection';
+export type GameMode = 'tag' | 'shadow_hunt';
 
 export type CameraViewMode = 'first_person' | 'third_person';
 
-export type LocomotionStyle = 'gorilla_pure' | 'hybrid_stick';
+export type LocomotionStyle = 'gorilla_pure';
 
 export type SurfaceType = 'grass' | 'wood' | 'bark' | 'stone' | 'leaves' | 'water';
+
+export type StarShirt = 'beta_tester' | null;
+export type StarBadge = 'admin' | null;
 
 export interface BoxCollider {
   kind: 'box';
@@ -65,10 +68,33 @@ export interface RemotePlayerSnapshot {
   yaw: number;
   leftHand: { x: number; y: number; z: number };
   rightHand: { x: number; y: number; z: number };
+  rightHandDir?: { x: number; y: number; z: number };
+  flashlightOn?: boolean;
   isLava: boolean;
   tagsCount: number;
   micEnabled?: boolean;
   speaking?: boolean;
+  loudness?: number;
+  shirt?: StarShirt;
+  badge?: StarBadge;
+  isAdmin?: boolean;
+}
+
+export interface BotSnapshot {
+  id: string;
+  name: string;
+  colorHex: number;
+  pos: { x: number; y: number; z: number };
+  yaw: number;
+  isLava: boolean;
+}
+
+export interface MonsterSnapshot {
+  active: boolean;
+  pos: { x: number; y: number; z: number };
+  yaw: number;
+  alerted: boolean;
+  targetName: string | null;
 }
 
 export interface HudSnapshot {
@@ -86,12 +112,14 @@ export interface HudSnapshot {
   totalGorillas: number;
   roundTimeLeft: number;
   roundStatus: 'active' | 'lava_win' | 'survivors_win';
+  roundWinners: string[];
   tagsCount: number;
   lastEventText: string | null;
   roomId: string;
   vrUsername: string;
   mpConnected: boolean;
   mpRemoteCount: number;
+  totalOnlinePlayers: number;
   mpRoster: {
     id: string;
     name: string;
@@ -99,8 +127,18 @@ export interface HudSnapshot {
     isSelf: boolean;
     micEnabled: boolean;
     speaking: boolean;
+    shirt: StarShirt;
+    badge: StarBadge;
   }[];
   voiceMicState: VoiceMicState;
   voicePeerCount: number;
   voiceError: string | null;
+  loudness: number;
+  tooLoud: boolean;
+  flashlightOn: boolean;
+  horrorMonsterAlert: boolean;
+  shirt: StarShirt;
+  badge: StarBadge;
+  isAdmin: boolean;
+  adminClaimed: boolean;
 }

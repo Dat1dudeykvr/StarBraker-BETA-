@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GORILLA_COLORS, LocomotionStyle, VoiceMicState } from './types';
+import { GameMode, GORILLA_COLORS, StarBadge, StarShirt, VoiceMicState } from './types';
 
 export interface VrMenuButton {
   id: string;
@@ -12,19 +12,27 @@ export interface VrMenuButton {
 export interface VrMenuState {
   vrUsername: string;
   roomId: string;
+  mode: GameMode;
   playerIsLava: boolean;
   survivorsCount: number;
   totalStars: number;
+  starsOnline: number;
+  maxRoomPlayers: number;
+  totalOnlinePlayers: number;
   roundTimeLeft: number;
   speed: number;
   altitude: number;
   colorHex: number;
-  locomotionStyle: LocomotionStyle;
   muted: boolean;
   micState: VoiceMicState;
+  loudness: number;
+  tooLoud: boolean;
+  flashlightOn: boolean;
+  shirt: StarShirt;
+  badge: StarBadge;
 }
 
-const ROOM_PRESETS = ['SAKURA', 'STAR1', 'QUEST', 'FOREST'];
+const ROOM_PRESETS = ['SAKURA', 'STAR1', 'QUEST', 'HORROR'];
 
 const BUTTONS: VrMenuButton[] = [
   ...GORILLA_COLORS.map((c, idx) => ({
@@ -35,7 +43,7 @@ const BUTTONS: VrMenuButton[] = [
     h: 54,
   })),
   { id: 'room:cycle', x: 44, y: 312, w: 326, h: 64 },
-  { id: 'loco:toggle', x: 398, y: 312, w: 326, h: 64 },
+  { id: 'mode:toggle', x: 398, y: 312, w: 326, h: 64 },
   { id: 'hub:return', x: 44, y: 398, w: 186, h: 66 },
   { id: 'mic:toggle', x: 244, y: 398, w: 162, h: 66 },
   { id: 'audio:toggle', x: 420, y: 398, w: 152, h: 66 },
@@ -47,6 +55,8 @@ const _tempMatrix = new THREE.Matrix4();
 const _rayOrigin = new THREE.Vector3();
 const _rayDir = new THREE.Vector3();
 const _fwd = new THREE.Vector3();
+const _desiredPos = new THREE.Vector3();
+const _negZ = new THREE.Vector3(0, 0, -1);
 
 export class VrMenu3D {
   public group = new THREE.Group();
@@ -59,6 +69,7 @@ export class VrMenu3D {
   private tex: THREE.CanvasTexture;
   private hoveredButtonId: string | null = null;
   private lastDrawTime = 0;
+  private followDir = new THREE.Vector3(0, 0, -1);
 
   constructor(scene: THREE.Scene) {
     this.canvas = document.createElement('canvas');
@@ -108,8 +119,9 @@ export class VrMenu3D {
       _fwd.y = 0;
       if (_fwd.lengthSq() < 0.001) _fwd.set(0, 0, -1);
       _fwd.normalize();
-      this.group.position.copy(headWorldPos).addScaledVector(_fwd, 1.35);
-      this.group.position.y = headWorldPos.y - 0.06;
+      this.followDir.copy(_fwd);
+      this.group.position.copy(headWorldPos).addScaledVector(this.followDir, 1.32);
+      this.group.position.y = headWorldPos.y - 0.08;
       this.group.lookAt(headWorldPos.x, this.group.position.y, headWorldPos.z);
     }
   }
@@ -121,14 +133,39 @@ export class VrMenu3D {
     this.hoveredButtonId = null;
   }
 
+  public updateFollow(
+    headWorldPos: THREE.Vector3,
+    headWorldQuat: THREE.Quaternion,
+    dt: number,
+  ) {
+    if (!this.open) return;
+
+    _fwd.set(0, 0, -1).applyQuaternion(headWorldQuat);
+    _fwd.y = 0;
+    if (_fwd.lengthSq() > 0.001) {
+      _fwd.normalize();
+      // Gently orbit menu back in front only if player turns > ~35 deg away so button aiming stays steady
+      const dot = this.followDir.dot(_fwd);
+      const turnAlpha = dot < 0.82 ? 1 - Math.exp(-5.0 * dt) : 1 - Math.exp(-0.9 * dt);
+      this.followDir.lerp(_fwd, turnAlpha).normalize();
+    }
+
+    _desiredPos.copy(headWorldPos).addScaledVector(this.followDir, 1.32);
+    _desiredPos.y = headWorldPos.y - 0.08;
+
+    const posAlpha = 1 - Math.exp(-10.0 * Math.min(dt, 0.05));
+    this.group.position.lerp(_desiredPos, posAlpha);
+    this.group.lookAt(headWorldPos.x, this.group.position.y, headWorldPos.z);
+  }
+
   public updateInteraction(
-    rightController: THREE.Object3D,
+    rightRayController: THREE.Object3D,
     triggerJustPressed: boolean,
     state: VrMenuState,
     actions: {
       onSelectColor: (hex: number) => void;
       onJoinRoom: (roomId: string) => void;
-      onToggleLocomotion: () => void;
+      onToggleMode: () => void;
       onReturnToHub: () => void;
       onToggleMic: () => void;
       onToggleMute: () => void;
@@ -139,14 +176,14 @@ export class VrMenu3D {
       return;
     }
 
-    rightController.updateMatrixWorld(true);
-    _tempMatrix.extractRotation(rightController.matrixWorld);
-    _rayOrigin.setFromMatrixPosition(rightController.matrixWorld);
+    rightRayController.updateMatrixWorld(true);
+    _tempMatrix.extractRotation(rightRayController.matrixWorld);
+    _rayOrigin.setFromMatrixPosition(rightRayController.matrixWorld);
     _rayDir.set(0, 0, -1).applyMatrix4(_tempMatrix).normalize();
 
     this.laserLine.visible = true;
     this.laserLine.position.copy(_rayOrigin);
-    this.laserLine.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), _rayDir);
+    this.laserLine.quaternion.setFromUnitVectors(_negZ, _rayDir);
 
     _raycaster.set(_rayOrigin, _rayDir);
     const hits = _raycaster.intersectObject(this.panelMesh, false);
@@ -171,8 +208,8 @@ export class VrMenu3D {
         const curIdx = ROOM_PRESETS.indexOf(state.roomId);
         const nextRoom = ROOM_PRESETS[(curIdx + 1) % ROOM_PRESETS.length];
         actions.onJoinRoom(nextRoom);
-      } else if (id === 'loco:toggle') {
-        actions.onToggleLocomotion();
+      } else if (id === 'mode:toggle') {
+        actions.onToggleMode();
       } else if (id === 'hub:return') {
         actions.onReturnToHub();
         this.close();
@@ -186,7 +223,7 @@ export class VrMenu3D {
     }
 
     const now = performance.now();
-    if (now - this.lastDrawTime > 90) {
+    if (now - this.lastDrawTime > 85) {
       this.lastDrawTime = now;
       this.redraw(state);
     }
@@ -194,49 +231,87 @@ export class VrMenu3D {
 
   private redraw(state: VrMenuState) {
     const ctx = this.ctx;
-    ctx.fillStyle = '#0e1511';
+    const isHorror = state.mode === 'shadow_hunt';
+    ctx.fillStyle = isHorror ? '#12080d' : '#0e1511';
     ctx.fillRect(0, 0, 768, 512);
 
-    ctx.strokeStyle = '#f59e0b';
+    ctx.strokeStyle = isHorror ? '#ef4444' : '#f59e0b';
     ctx.lineWidth = 5;
     ctx.strokeRect(10, 10, 748, 492);
 
     // Header
-    ctx.fillStyle = '#fbbf24';
-    ctx.font = 'bold 30px sans-serif';
+    ctx.fillStyle = isHorror ? '#fca5a5' : '#fbbf24';
+    ctx.font = 'bold 28px sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText('STARBRAKER · VR MENU', 44, 58);
+    ctx.fillText('STARBRAKER · PERSONAL VR MENU', 44, 56);
 
     ctx.fillStyle = '#a7f3d0';
-    ctx.font = 'bold 22px monospace';
+    ctx.font = 'bold 21px monospace';
     ctx.textAlign = 'right';
-    ctx.fillText(`VR USER: ${state.vrUsername}`, 724, 56);
+    const badgeTag = state.badge === 'admin' ? '[AdMiN] ' : '';
+    ctx.fillText(`${badgeTag}${state.vrUsername}`, 724, 56);
 
     // Match Status Row
     ctx.textAlign = 'left';
-    ctx.fillStyle = state.playerIsLava ? '#fb923c' : '#e7e5e4';
-    ctx.font = 'bold 24px sans-serif';
+    ctx.fillStyle = state.tooLoud
+      ? '#f87171'
+      : state.playerIsLava
+        ? '#fb923c'
+        : '#e7e5e4';
+    ctx.font = 'bold 23px sans-serif';
+    const modeTitle = isHorror ? 'SHADOW HUNT' : 'TAG';
+    const roleLabel = isHorror
+      ? state.playerIsLava
+        ? 'CAUGHT'
+        : state.tooLoud
+          ? 'TOO LOUD! RUN!'
+          : 'STAY SILENT'
+      : state.playerIsLava
+        ? 'LAVA STAR'
+        : 'RUNNER';
     ctx.fillText(
-      `INFECTION · ${state.playerIsLava ? 'LAVA STAR' : 'RUNNER'} · SURVIVORS ${state.survivorsCount}/${state.totalStars}`,
+      `${modeTitle} · ${roleLabel} · SURVIVORS ${state.survivorsCount}/${state.totalStars}`,
       44,
-      114,
+      102,
     );
 
     const sec = Math.max(0, Math.floor(state.roundTimeLeft));
-    const tStr = `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
-    ctx.fillStyle = '#cbd5e1';
-    ctx.font = '20px monospace';
+    const tStr = isHorror
+      ? 'NO TIMER'
+      : `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
+    const lightTag = state.flashlightOn ? ' · LIGHT ON' : ' · LIGHT OFF (A)';
+    const shirtTag = state.shirt === 'beta_tester' ? ' · BETA SHIRT' : '';
+
+    ctx.fillStyle = '#6ee7b7';
+    ctx.font = 'bold 19px monospace';
     ctx.fillText(
-      `TIMER ${tStr}  ·  SPEED ${state.speed.toFixed(1)} m/s  ·  ALT ${state.altitude.toFixed(1)}m  ·  ARM 1.00x`,
+      `STARS ONLINE: ${state.starsOnline}/${state.maxRoomPlayers} · TOTAL IN GAME: ${state.totalOnlinePlayers}`,
       44,
-      152,
+      138,
     );
 
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '17px monospace';
+    ctx.fillText(
+      `${isHorror ? 'NO TIMER' : `TIME ${tStr}`} · SPD ${state.speed.toFixed(1)} · ALT ${state.altitude.toFixed(1)}m${lightTag}${shirtTag}`,
+      44,
+      168,
+    );
+
+    // Noise Meter inside Menu
     ctx.fillStyle = '#94a3b8';
-    ctx.font = 'bold 18px sans-serif';
+    ctx.font = 'bold 17px sans-serif';
     ctx.fillText('STAR COLOR', 44, 212);
 
-    // Color swatches
+    ctx.fillStyle = state.tooLoud ? '#fca5a5' : '#94a3b8';
+    ctx.textAlign = 'right';
+    ctx.fillText(
+      `NOISE ${Math.round(state.loudness * 100)}% ${state.tooLoud ? '(TOO LOUD!)' : ''}`,
+      724,
+      212,
+    );
+    ctx.textAlign = 'left';
+
     GORILLA_COLORS.forEach((c, idx) => {
       const btn = BUTTONS[idx];
       const active = state.colorHex === c.hex;
@@ -259,18 +334,23 @@ export class VrMenu3D {
       ctx.strokeRect(btn.x, btn.y, btn.w, btn.h);
 
       ctx.fillStyle = textCol;
-      ctx.font = 'bold 20px sans-serif';
+      ctx.font = 'bold 19px sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(label, btn.x + btn.w * 0.5, btn.y + btn.h * 0.5);
     };
 
-    drawBtn('room:cycle', `ROOM: ${state.roomId} (SWITCH)`, '#1e293b', '#34d399');
     drawBtn(
-      'loco:toggle',
-      state.locomotionStyle === 'gorilla_pure' ? 'MOVE: ARM-PUSH' : 'MOVE: HYBRID STICK',
+      'room:cycle',
+      `ROOM: ${state.roomId} (${state.starsOnline}/${state.maxRoomPlayers})`,
       '#1e293b',
-      '#fde68a',
+      '#34d399',
+    );
+    drawBtn(
+      'mode:toggle',
+      isHorror ? 'MODE: SHADOW HUNT (PLAYERS)' : 'MODE: TAG (SWITCH)',
+      isHorror ? '#450a0a' : '#1e293b',
+      isHorror ? '#fca5a5' : '#fde68a',
     );
     drawBtn('hub:return', 'START HUB', '#1f2937');
     drawBtn(
@@ -292,7 +372,11 @@ export class VrMenu3D {
     ctx.textAlign = 'center';
     ctx.fillStyle = '#94a3b8';
     ctx.font = '16px sans-serif';
-    ctx.fillText('Point Right Controller + Pull Trigger  ·  Left Y / Stick Click = Toggle Menu', 384, 488);
+    ctx.fillText(
+      'Follows you · Right Ray+Trigger · Right A = Flashlight · Left Y = Menu · Left X = Spawn',
+      384,
+      488,
+    );
 
     this.tex.needsUpdate = true;
   }

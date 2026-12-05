@@ -7,7 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
 import { soundEngine } from './game/audio';
 import { CanopyGameEngine } from './game/engine';
-import { GORILLA_COLORS, HudSnapshot, LocomotionStyle } from './game/types';
+import { GameMode, GORILLA_COLORS, HudSnapshot } from './game/types';
 
 const INITIAL_HUD: HudSnapshot = {
   speed: 0,
@@ -18,22 +18,32 @@ const INITIAL_HUD: HudSnapshot = {
   vrControllersActive: 0,
   vrMenuOpen: false,
   locomotionStyle: 'gorilla_pure',
-  mode: 'infection',
+  mode: 'tag',
   playerIsLava: false,
-  survivorsCount: 4,
-  totalGorillas: 5,
-  roundTimeLeft: 75,
+  survivorsCount: 9,
+  totalGorillas: 10,
+  roundTimeLeft: 120,
   roundStatus: 'active',
+  roundWinners: [],
   tagsCount: 0,
   lastEventText: null,
   roomId: 'SAKURA',
   vrUsername: 'QuestStar',
   mpConnected: false,
   mpRemoteCount: 0,
+  totalOnlinePlayers: 1,
   mpRoster: [],
   voiceMicState: 'off',
   voicePeerCount: 0,
   voiceError: null,
+  loudness: 0,
+  tooLoud: false,
+  flashlightOn: false,
+  horrorMonsterAlert: false,
+  shirt: null,
+  badge: null,
+  isAdmin: false,
+  adminClaimed: false,
 };
 
 export default function App() {
@@ -41,7 +51,15 @@ export default function App() {
   const engineRef = useRef<CanopyGameEngine | null>(null);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
-  const [selectedColorHex, setSelectedColorHex] = useState<number>(GORILLA_COLORS[0].hex);
+  const [selectedColorHex, setSelectedColorHex] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('starbraker_color_hex'));
+      if (GORILLA_COLORS.some((c) => c.hex === saved)) return saved;
+    } catch {
+      // ignore
+    }
+    return GORILLA_COLORS[0].hex;
+  });
   const [muted, setMuted] = useState(false);
   const [contextLost, setContextLost] = useState(false);
 
@@ -62,8 +80,8 @@ export default function App() {
     };
   }, []);
 
-  const handleSelectLocomotionStyle = useCallback((style: LocomotionStyle) => {
-    engineRef.current?.setLocomotionStyle(style);
+  const handleSelectMode = useCallback((mode: GameMode) => {
+    engineRef.current?.setMode(mode);
   }, []);
 
   const handleSelectColor = useCallback((hex: number) => {
@@ -99,6 +117,14 @@ export default function App() {
     engineRef.current?.setVrUsername(name);
   }, []);
 
+  const handleSubmitAdminPasscode = useCallback(
+    async (passcode: string, isClaim: boolean) => {
+      if (!engineRef.current) return { ok: false, error: 'Engine initializing' };
+      return engineRef.current.submitAdminPasscode(passcode, isClaim);
+    },
+    [],
+  );
+
   return (
     <main className="relative h-full w-full overflow-hidden bg-[#0e1511]">
       <div ref={mountRef} className="h-full w-full" />
@@ -108,13 +134,14 @@ export default function App() {
         selectedColorHex={selectedColorHex}
         muted={muted}
         contextLost={contextLost}
-        onSelectLocomotionStyle={handleSelectLocomotionStyle}
+        onSelectMode={handleSelectMode}
         onSelectColor={handleSelectColor}
         onToggleMute={handleToggleMute}
         onToggleMic={handleToggleMic}
         onEnterVr={handleEnterVr}
         onJoinRoom={handleJoinRoom}
         onChangeVrUsername={handleChangeVrUsername}
+        onSubmitAdminPasscode={handleSubmitAdminPasscode}
       />
     </main>
   );

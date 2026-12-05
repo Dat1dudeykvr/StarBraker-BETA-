@@ -2,27 +2,34 @@ import React, { useEffect, useState } from 'react';
 import {
   Check,
   Copy,
+  Download,
+  Ghost,
   Glasses,
+  Image as ImageIcon,
+  Lock,
   Mic,
   MicOff,
+  ShieldCheck,
+  Sparkles,
   Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { GORILLA_COLORS, HudSnapshot, LocomotionStyle } from '../game/types';
+import { GameMode, GORILLA_COLORS, HudSnapshot } from '../game/types';
 
 interface GameHudProps {
   hud: HudSnapshot;
   selectedColorHex: number;
   muted: boolean;
   contextLost: boolean;
-  onSelectLocomotionStyle: (style: LocomotionStyle) => void;
+  onSelectMode: (mode: GameMode) => void;
   onSelectColor: (hex: number) => void;
   onToggleMute: () => void;
   onToggleMic: () => void;
   onEnterVr: () => void;
   onJoinRoom: (roomId: string) => void;
   onChangeVrUsername: (name: string) => void;
+  onSubmitAdminPasscode: (passcode: string, isClaim: boolean) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export const GameHud: React.FC<GameHudProps> = ({
@@ -30,17 +37,23 @@ export const GameHud: React.FC<GameHudProps> = ({
   selectedColorHex,
   muted,
   contextLost,
-  onSelectLocomotionStyle,
+  onSelectMode,
   onSelectColor,
   onToggleMute,
   onToggleMic,
   onEnterVr,
   onJoinRoom,
   onChangeVrUsername,
+  onSubmitAdminPasscode,
 }) => {
   const [roomInput, setRoomInput] = useState(hud.roomId);
   const [vrNameInput, setVrNameInput] = useState(hud.vrUsername);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [showStorePics, setShowStorePics] = useState(false);
+  const [showAdminDrawer, setShowAdminDrawer] = useState(false);
+  const [adminCode, setAdminCode] = useState('');
+  const [adminError, setAdminError] = useState<string | null>(null);
+  const [adminBusy, setAdminBusy] = useState(false);
 
   useEffect(() => {
     setRoomInput(hud.roomId);
@@ -62,6 +75,21 @@ export const GameHud: React.FC<GameHudProps> = ({
     }
   };
 
+  const handleAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminCode.trim()) return;
+    setAdminBusy(true);
+    setAdminError(null);
+    const result = await onSubmitAdminPasscode(adminCode, !hud.adminClaimed);
+    setAdminBusy(false);
+    if (!result.ok) {
+      setAdminError(result.error || 'Could not unlock Admin');
+    } else {
+      setAdminCode('');
+      setShowAdminDrawer(false);
+    }
+  };
+
   const formatTime = (sec: number) => {
     const s = Math.max(0, sec);
     const m = Math.floor(s / 60);
@@ -71,36 +99,58 @@ export const GameHud: React.FC<GameHudProps> = ({
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between">
-      {/* Top Bar: Minimal Tabular Telemetry */}
+      {/* Top Bar */}
       <div className="flex items-start justify-between px-5 pt-4">
         <div className="pointer-events-auto rounded-xl border border-white/10 bg-[#0e1511]/90 px-4 py-2.5 shadow-lg">
           <div className="flex items-baseline gap-3">
             <h1 className="font-display text-lg font-bold tracking-tight text-stone-100 whitespace-nowrap">
               StarBraker
             </h1>
-            <span className="text-xs text-amber-300 whitespace-nowrap">
-              VR Only · Infection
+            <span
+              className={`text-xs whitespace-nowrap font-semibold ${
+                hud.mode === 'shadow_hunt' ? 'text-red-400' : 'text-amber-300'
+              }`}
+            >
+              {hud.mode === 'shadow_hunt' ? 'VR · Shadow Hunt' : 'VR · Tag'}
             </span>
+            {hud.badge === 'admin' && (
+              <span className="border border-white bg-black px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-white">
+                AdMiN
+              </span>
+            )}
+            {hud.shirt === 'beta_tester' && (
+              <span className="border border-white/60 bg-red-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                BETA TESTER
+              </span>
+            )}
           </div>
 
           <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-stone-300 font-mono-tabular">
             <span>VR User: {hud.vrUsername}</span>
             <span aria-hidden="true" className="text-stone-600">·</span>
             <span>
-              Survivors {hud.survivorsCount}/{hud.totalGorillas}
+              {hud.survivorsCount}/{hud.totalGorillas} Left
             </span>
             <span aria-hidden="true" className="text-stone-600">·</span>
-            <span>{formatTime(hud.roundTimeLeft)}</span>
+            <span>
+              {hud.mode === 'shadow_hunt' ? 'No Timer' : formatTime(hud.roundTimeLeft)}
+            </span>
             <span aria-hidden="true" className="text-stone-600">·</span>
             <span className={hud.mpConnected ? 'text-emerald-400' : 'text-stone-400'}>
-              Room {hud.roomId} ({1 + hud.mpRemoteCount} Online)
+              Stars Online: {1 + hud.mpRemoteCount}/10 ({hud.roomId})
+            </span>
+            <span aria-hidden="true" className="text-stone-600">·</span>
+            <span className="text-amber-300">
+              Total On Game: {hud.totalOnlinePlayers}
             </span>
           </div>
         </div>
 
-        {hud.lastEventText && (
+        {(hud.lastEventText || (hud.roundStatus === 'survivors_win' && hud.roundWinners.length > 0)) && (
           <div className="rounded-lg border border-amber-400/30 bg-[#0e1511]/92 px-4 py-2 text-xs font-medium text-amber-200 shadow-lg">
-            {hud.lastEventText}
+            {hud.roundStatus === 'survivors_win' && hud.roundWinners.length > 0
+              ? `Survived Timer: ${hud.roundWinners.join(', ')}`
+              : hud.lastEventText}
           </div>
         )}
 
@@ -108,19 +158,13 @@ export const GameHud: React.FC<GameHudProps> = ({
           <button
             type="button"
             onClick={onToggleMic}
-            title={
-              hud.voiceMicState === 'active'
-                ? 'Mute Microphone'
-                : 'Enable Voice Chat Mic'
-            }
-            aria-label={
-              hud.voiceMicState === 'active'
-                ? 'Mute Microphone'
-                : 'Enable Voice Chat Mic'
-            }
+            title={hud.voiceMicState === 'active' ? 'Mute Microphone' : 'Enable Voice Chat Mic'}
+            aria-label={hud.voiceMicState === 'active' ? 'Mute Microphone' : 'Enable Voice Chat Mic'}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium cursor-pointer ${
               hud.voiceMicState === 'active'
-                ? 'border-emerald-400/50 bg-emerald-950/80 text-emerald-200 hover:bg-emerald-900/80'
+                ? hud.tooLoud
+                  ? 'border-red-400/70 bg-red-950/85 text-red-200 hover:bg-red-900/85'
+                  : 'border-emerald-400/50 bg-emerald-950/80 text-emerald-200 hover:bg-emerald-900/80'
                 : 'border-white/12 bg-[#0e1511]/90 text-stone-200 hover:bg-white/10'
             }`}
           >
@@ -131,7 +175,9 @@ export const GameHud: React.FC<GameHudProps> = ({
             )}
             <span className="whitespace-nowrap">
               {hud.voiceMicState === 'active'
-                ? 'Mic Live'
+                ? hud.tooLoud
+                  ? 'TOO LOUD!'
+                  : 'Mic Live'
                 : hud.voiceMicState === 'muted'
                   ? 'Mic Muted'
                   : hud.voiceMicState === 'denied'
@@ -152,7 +198,6 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
       </div>
 
-      {/* WebGL Context Lost Fallback */}
       {contextLost && (
         <div className="pointer-events-auto mx-auto my-auto rounded-xl border border-white/15 bg-[#0e1511]/95 px-6 py-5 text-center shadow-2xl">
           <p className="font-display text-base font-semibold text-stone-100">
@@ -164,9 +209,9 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
       )}
 
-      {/* VR-Only Login & Launch Card when outside headset */}
+      {/* VR-Only Login & Setup Card */}
       {!contextLost && !hud.isVrActive && (
-        <div className="pointer-events-auto mx-auto my-auto w-full max-w-[460px] px-4">
+        <div className="pointer-events-auto mx-auto my-auto w-full max-w-[476px] px-4">
           <div className="rounded-2xl border border-white/15 bg-[#0e1511]/94 p-5 shadow-2xl">
             <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3.5">
               <div>
@@ -174,208 +219,320 @@ export const GameHud: React.FC<GameHudProps> = ({
                   StarBraker VR
                 </h2>
                 <p className="mt-0.5 text-xs text-stone-300">
-                  VR Headset Required · Arm Power 1.00x · Infection Mode
+                  Stars Online: {1 + hud.mpRemoteCount}/10 · Total On Game: {hud.totalOnlinePlayers} ·{' '}
+                  {hud.mode === 'shadow_hunt' ? 'Shadow Hunt (No Timer · Hide In Rooms)' : 'Tag (Japan · 2:00 Timer · AI Max 10)'}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleCopyInvite()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-white/10 cursor-pointer shrink-0"
-              >
-                {copiedLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                <span>{copiedLink ? 'Copied' : 'Invite'}</span>
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowAdminDrawer((prev) => !prev)}
+                  title="Owner Admin Unlock"
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer shrink-0 ${
+                    hud.isAdmin
+                      ? 'border-white bg-black text-white'
+                      : 'border-white/15 bg-white/5 text-stone-200 hover:bg-white/10'
+                  }`}
+                >
+                  {hud.isAdmin ? <ShieldCheck className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+                  <span>{hud.isAdmin ? 'AdMiN' : 'Owner'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowStorePics((prev) => !prev)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-stone-200 hover:bg-white/10 cursor-pointer shrink-0"
+                >
+                  <ImageIcon className="h-3.5 w-3.5 text-emerald-300" />
+                  <span>{showStorePics ? 'Back' : 'Pics'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyInvite()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-white/10 cursor-pointer shrink-0"
+                >
+                  {copiedLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copiedLink ? 'Copied' : 'Invite'}</span>
+                </button>
+              </div>
             </div>
 
-            {/* VR Username & Room Setup */}
-            <div className="mt-4 space-y-3">
-              <div>
-                <label className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-stone-400">
-                  VR Username
-                </label>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    onChangeVrUsername(vrNameInput);
-                  }}
-                  className="flex items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    maxLength={14}
-                    value={vrNameInput}
-                    onChange={(e) => {
-                      setVrNameInput(e.target.value);
-                      onChangeVrUsername(e.target.value);
+            {showAdminDrawer && (
+              <form
+                onSubmit={(e) => void handleAdminSubmit(e)}
+                className="mt-3 rounded-xl border border-white/20 bg-black/70 p-3 space-y-2"
+              >
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-white">
+                    {hud.isAdmin
+                      ? 'AdMiN Unlocked! Press the B&W button inside Start Hub.'
+                      : hud.adminClaimed
+                        ? 'Enter Owner Admin Passcode'
+                        : 'Set Your Secret Owner Admin Passcode (1st Time)'}
+                  </span>
+                </div>
+                {!hud.isAdmin && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={adminCode}
+                      onChange={(e) => setAdminCode(e.target.value)}
+                      placeholder={hud.adminClaimed ? 'Enter passcode...' : 'Create passcode (4+ chars)'}
+                      className="w-full rounded-lg border border-white/20 bg-black px-3 py-1.5 text-xs text-white focus:border-white focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={adminBusy}
+                      className="rounded-lg bg-white px-3 py-1.5 text-xs font-bold text-black hover:bg-stone-200 cursor-pointer shrink-0"
+                    >
+                      {adminBusy ? '...' : hud.adminClaimed ? 'Unlock' : 'Claim'}
+                    </button>
+                  </div>
+                )}
+                {adminError && <p className="text-[11px] text-red-400">{adminError}</p>}
+              </form>
+            )}
+
+            {showStorePics ? (
+              <div className="mt-4 space-y-3">
+                <p className="text-xs text-stone-300">
+                  Save these in-game pics for your Meta Horizon Store Beta page:
+                </p>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="rounded-xl border border-white/12 bg-black/35 p-2">
+                    <img
+                      src="/store-art/starbraker-landscape-2560x1440.png"
+                      alt="StarBraker wide in-game cover"
+                      className="h-24 w-full rounded-lg object-cover"
+                    />
+                    <a
+                      href="/store-art/starbraker-landscape-2560x1440.png"
+                      download="starbraker-landscape-2560x1440.png"
+                      className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-[11px] font-bold text-stone-950 hover:bg-emerald-400"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Wide 2560×1440</span>
+                    </a>
+                  </div>
+                  <div className="rounded-xl border border-white/12 bg-black/35 p-2">
+                    <img
+                      src="/store-art/starbraker-square-1440x1440.png"
+                      alt="StarBraker square app icon"
+                      className="h-24 w-full rounded-lg object-cover"
+                    />
+                    <a
+                      href="/store-art/starbraker-square-1440x1440.png"
+                      download="starbraker-square-1440x1440.png"
+                      className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-2.5 py-1.5 text-[11px] font-bold text-stone-950 hover:bg-amber-300"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Square 1440×1440</span>
+                    </a>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-4 space-y-3">
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <label className="text-[11px] font-medium uppercase tracking-wider text-stone-400">
+                      Meta Quest Name (Saved on Headset)
+                    </label>
+                  </div>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      onChangeVrUsername(vrNameInput);
                     }}
-                    placeholder="Enter VR Username"
-                    aria-label="VR Username"
-                    className="w-full rounded-lg border border-white/15 bg-black/45 px-3 py-2 text-xs text-stone-100 focus:border-amber-400 focus:outline-none"
-                  />
-                </form>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-stone-400">
-                  Multiplayer Room Code
-                </label>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    onJoinRoom(roomInput);
-                  }}
-                  className="flex items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    maxLength={10}
-                    value={roomInput}
-                    onChange={(e) => setRoomInput(e.target.value.toUpperCase())}
-                    placeholder="SAKURA"
-                    aria-label="Room code"
-                    className="w-full rounded-lg border border-white/15 bg-black/45 px-3 py-2 font-mono-tabular text-xs uppercase text-stone-100 focus:border-emerald-400 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-2 text-xs font-semibold text-stone-100 hover:bg-white/20 cursor-pointer shrink-0"
                   >
-                    <Users className="h-3.5 w-3.5" />
-                    <span>Join</span>
-                  </button>
-                </form>
-              </div>
-
-              {/* Star Color & Locomotion */}
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <div className="flex items-center gap-1.5" role="group" aria-label="Star fur color">
-                  {GORILLA_COLORS.map((c) => {
-                    const active = selectedColorHex === c.hex;
-                    return (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => onSelectColor(c.hex)}
-                        title={c.name}
-                        aria-label={c.name}
-                        className={`h-6 w-6 rounded-md border transition-transform cursor-pointer ${
-                          active
-                            ? 'scale-110 border-amber-400 ring-2 ring-amber-400/50'
-                            : 'border-white/20 hover:scale-105'
-                        }`}
-                        style={{ backgroundColor: c.css }}
-                      />
-                    );
-                  })}
+                    <input
+                      type="text"
+                      maxLength={14}
+                      value={vrNameInput}
+                      onChange={(e) => {
+                        setVrNameInput(e.target.value);
+                        onChangeVrUsername(e.target.value);
+                      }}
+                      placeholder="Enter your Meta Quest name"
+                      aria-label="VR Username"
+                      className="w-full rounded-lg border border-white/15 bg-black/45 px-3 py-2 text-xs text-stone-100 focus:border-amber-400 focus:outline-none"
+                    />
+                  </form>
+                  <p className="mt-1 text-[10px] text-stone-400">
+                    Quest Browser keeps Meta account names private — type yours once and it saves here!
+                  </p>
                 </div>
 
-                <div className="flex items-center gap-1 rounded-lg bg-white/5 p-1" role="group" aria-label="VR Locomotion style">
-                  {(
-                    [
-                      { id: 'gorilla_pure', label: 'Arm-Push' },
-                      { id: 'hybrid_stick', label: 'Hybrid Stick' },
-                    ] as { id: LocomotionStyle; label: string }[]
-                  ).map((loc) => (
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-stone-400">
+                    Multiplayer Room Code
+                  </label>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      onJoinRoom(roomInput);
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <input
+                      type="text"
+                      maxLength={10}
+                      value={roomInput}
+                      onChange={(e) => setRoomInput(e.target.value.toUpperCase())}
+                      placeholder="SAKURA"
+                      aria-label="Room code"
+                      className="w-full rounded-lg border border-white/15 bg-black/45 px-3 py-2 font-mono-tabular text-xs uppercase text-stone-100 focus:border-emerald-400 focus:outline-none"
+                    />
                     <button
-                      key={loc.id}
+                      type="submit"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-2 text-xs font-semibold text-stone-100 hover:bg-white/20 cursor-pointer shrink-0"
+                    >
+                      <Users className="h-3.5 w-3.5" />
+                      <span>Join</span>
+                    </button>
+                  </form>
+                </div>
+
+                {/* Game Mode Switcher & Star Fur Color */}
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <div className="flex items-center gap-1.5" role="group" aria-label="Star fur color">
+                    {GORILLA_COLORS.map((c) => {
+                      const active = selectedColorHex === c.hex;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => onSelectColor(c.hex)}
+                          title={c.name}
+                          aria-label={c.name}
+                          className={`h-6 w-6 rounded-md border transition-transform cursor-pointer ${
+                            active
+                              ? 'scale-110 border-amber-400 ring-2 ring-amber-400/50'
+                              : 'border-white/20 hover:scale-105'
+                          }`}
+                          style={{ backgroundColor: c.css }}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-1 rounded-lg bg-white/5 p-1" role="group" aria-label="Game mode">
+                    <button
                       type="button"
-                      onClick={() => onSelectLocomotionStyle(loc.id)}
-                      className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                        hud.locomotionStyle === loc.id
+                      onClick={() => onSelectMode('tag')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        hud.mode === 'tag'
                           ? 'bg-emerald-500 text-stone-950 font-semibold'
                           : 'text-stone-300 hover:text-white'
                       }`}
                     >
-                      {loc.label}
+                      <Sparkles className="h-3 w-3" />
+                      <span>Tag</span>
                     </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Spatial Voice Chat Control */}
-              <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2.5">
-                <div className="text-xs text-stone-300">
-                  <span className="font-medium text-stone-100">3D Voice Chat</span>
-                  <span className="text-stone-400"> · Hear nearby Stars</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={onToggleMic}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
-                    hud.voiceMicState === 'active'
-                      ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
-                      : 'border-white/15 bg-white/8 text-stone-200 hover:bg-white/15'
-                  }`}
-                >
-                  {hud.voiceMicState === 'active' ? (
-                    <Mic className="h-3.5 w-3.5 text-emerald-300" />
-                  ) : (
-                    <MicOff className="h-3.5 w-3.5 text-stone-400" />
-                  )}
-                  <span>
-                    {hud.voiceMicState === 'active'
-                      ? 'Mic On'
-                      : hud.voiceMicState === 'muted'
-                        ? 'Unmute Mic'
-                        : 'Turn On Mic'}
-                  </span>
-                </button>
-              </div>
-              {hud.voiceError && (
-                <p className="text-[11px] text-amber-300">{hud.voiceError}</p>
-              )}
-
-              {/* Roster inside Room */}
-              {hud.mpRoster.length > 0 && (
-                <div className="flex flex-wrap gap-2 border-t border-white/10 pt-2.5 text-[11px]">
-                  {hud.mpRoster.map((p) => (
-                    <span
-                      key={p.id}
-                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium ${
-                        p.speaking
-                          ? 'border-emerald-400/70 bg-emerald-950/60 text-emerald-200'
-                          : p.isLava
-                            ? 'border-orange-400/50 bg-orange-950/60 text-orange-200'
-                            : 'border-white/15 bg-white/5 text-stone-200'
+                    <button
+                      type="button"
+                      onClick={() => onSelectMode('shadow_hunt')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        hud.mode === 'shadow_hunt'
+                          ? 'bg-red-600 text-white font-semibold'
+                          : 'text-stone-300 hover:text-white'
                       }`}
                     >
-                      {p.micEnabled ? (
-                        <Mic className="h-3 w-3 text-emerald-300" />
-                      ) : (
-                        <MicOff className="h-3 w-3 text-stone-500" />
-                      )}
-                      <span>
-                        {p.name}
-                        {p.isSelf ? ' (You)' : ''}
-                        {p.isLava ? ' · LAVA' : ''}
-                      </span>
-                    </span>
-                  ))}
+                      <Ghost className="h-3 w-3" />
+                      <span>Shadow Hunt</span>
+                    </button>
+                  </div>
                 </div>
-              )}
 
-              {/* Primary Enter VR Action */}
-              <button
-                type="button"
-                onClick={onEnterVr}
-                disabled={!hud.vrSupported}
-                className={`mt-2 flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-bold transition-colors ${
-                  hud.vrSupported
-                    ? 'bg-emerald-500 text-stone-950 hover:bg-emerald-400 cursor-pointer shadow-lg'
-                    : 'border border-white/12 bg-white/5 text-stone-400 cursor-not-allowed'
-                }`}
-              >
-                <Glasses className="h-4 w-4" />
-                <span>
-                  {hud.vrSupported
-                    ? 'Enter VR (Start Hub)'
-                    : 'Open in Meta Quest Browser to Play VR'}
-                </span>
-              </button>
+                {/* Spatial Voice Chat Control + Loudness Bar */}
+                <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2.5">
+                  <div className="text-xs text-stone-300">
+                    <span className="font-medium text-stone-100">3D Voice & Noise Meter</span>
+                    <span className="text-stone-400">
+                      {hud.mode === 'shadow_hunt'
+                        ? ' · Hide in dark rooms (Light OFF [A])'
+                        : ' · Players replace 1 AI up to 10 Stars'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onToggleMic}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
+                      hud.voiceMicState === 'active'
+                        ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                        : 'border-white/15 bg-white/8 text-stone-200 hover:bg-white/15'
+                    }`}
+                  >
+                    {hud.voiceMicState === 'active' ? (
+                      <Mic className="h-3.5 w-3.5 text-emerald-300" />
+                    ) : (
+                      <MicOff className="h-3.5 w-3.5 text-stone-400" />
+                    )}
+                    <span>
+                      {hud.voiceMicState === 'active'
+                        ? 'Mic On'
+                        : hud.voiceMicState === 'muted'
+                          ? 'Unmute Mic'
+                          : 'Turn On Mic'}
+                    </span>
+                  </button>
+                </div>
+                {hud.voiceError && <p className="text-[11px] text-amber-300">{hud.voiceError}</p>}
 
-              <p className="text-center text-[11px] text-stone-400">
-                In VR: Press Left Controller Menu (Y / Stick) to toggle Mic or switch rooms · Right Trigger selects
-              </p>
-            </div>
+                {/* Roster inside Room */}
+                {hud.mpRoster.length > 0 && (
+                  <div className="flex flex-wrap gap-2 border-t border-white/10 pt-2.5 text-[11px]">
+                    {hud.mpRoster.map((p) => (
+                      <span
+                        key={p.id}
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium ${
+                          p.speaking
+                            ? 'border-emerald-400/70 bg-emerald-950/60 text-emerald-200'
+                            : p.isLava
+                              ? 'border-orange-400/50 bg-orange-950/60 text-orange-200'
+                              : 'border-white/15 bg-white/5 text-stone-200'
+                        }`}
+                      >
+                        {p.micEnabled ? (
+                          <Mic className="h-3 w-3 text-emerald-300" />
+                        ) : (
+                          <MicOff className="h-3 w-3 text-stone-500" />
+                        )}
+                        <span>
+                          {p.badge === 'admin' ? '[AdMiN] ' : ''}
+                          {p.name}
+                          {p.isSelf ? ' (You)' : ''}
+                          {p.isLava ? ' · LAVA' : ''}
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onEnterVr}
+                  disabled={!hud.vrSupported}
+                  className={`mt-2 flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-bold transition-colors ${
+                    hud.vrSupported
+                      ? hud.mode === 'shadow_hunt'
+                        ? 'bg-red-600 text-white hover:bg-red-500 cursor-pointer shadow-lg'
+                        : 'bg-emerald-500 text-stone-950 hover:bg-emerald-400 cursor-pointer shadow-lg'
+                      : 'border border-white/12 bg-white/5 text-stone-400 cursor-not-allowed'
+                  }`}
+                >
+                  <Glasses className="h-4 w-4" />
+                  <span>
+                    {hud.vrSupported
+                      ? `Enter VR (${hud.mode === 'shadow_hunt' ? 'Shadow Hunt' : 'Start Hub'})`
+                      : 'Open in Meta Quest Browser to Play VR'}
+                  </span>
+                </button>
+
+                <p className="text-center text-[11px] text-stone-400">
+                  Right [A] = Flashlight · Left [Y]/Stick = Menu · Left [X] = Spawn · Secret behind spawn!
+                </p>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -383,7 +540,8 @@ export const GameHud: React.FC<GameHudProps> = ({
       <div className="pb-4 text-center text-[11px] text-stone-400">
         {hud.isVrActive && (
           <span className="rounded-lg border border-white/10 bg-[#0e1511]/88 px-3 py-1.5 text-stone-200">
-            VR Active · Left Controller Y / Stick = Game Menu · Right Stick = Turn · Speed {hud.speed.toFixed(1)} m/s · Alt {hud.altitude.toFixed(1)} m
+            VR Active · Right A = Light ({hud.flashlightOn ? 'ON' : 'OFF'}) · Left Y = Menu · Speed {hud.speed.toFixed(1)} m/s
+            {hud.mode === 'shadow_hunt' && (hud.tooLoud ? ' · TOO LOUD!' : ' · Stay Quiet')}
           </span>
         )}
       </div>

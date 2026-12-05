@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { GameMode, StarBadge, StarShirt } from './types';
 
 export interface WristWatchDisplay {
   canvas: HTMLCanvasElement;
@@ -12,6 +13,8 @@ export interface GorillaRig {
   headGroup: THREE.Group;
   torsoMesh: THREE.Mesh;
   chestMesh: THREE.Mesh;
+  shirtGroup: THREE.Group;
+  badgeMesh: THREE.Mesh;
   leftShoulderPivot: THREE.Group;
   leftElbowPivot: THREE.Group;
   leftHandMesh: THREE.Mesh;
@@ -25,12 +28,102 @@ export interface GorillaRig {
   handMat: THREE.MeshStandardMaterial;
   lavaLight: THREE.PointLight | null;
   wristWatch: WristWatchDisplay | null;
+  flashlightPivot: THREE.Group | null;
+  flashlightLensMat: THREE.MeshStandardMaterial | null;
+  flashlightBeamMesh: THREE.Mesh | null;
+  flashlightSpot: THREE.SpotLight | null;
+  flashlightFill: THREE.PointLight | null;
 }
 
 const _shoulderWorld = new THREE.Vector3();
 const _targetLocal = new THREE.Vector3();
 const _armDir = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
+const _rootInvQuat = new THREE.Quaternion();
+const _localAim = new THREE.Vector3();
+const _downAxis = new THREE.Vector3(0, -1, 0);
+const _negZ = new THREE.Vector3(0, 0, -1);
+
+let cachedShirtTex: THREE.CanvasTexture | null = null;
+let cachedAdminBadgeTex: THREE.CanvasTexture | null = null;
+
+function getBetaTesterShirtTexture(): THREE.CanvasTexture {
+  if (cachedShirtTex) return cachedShirtTex;
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 512;
+  const ctx = c.getContext('2d')!;
+
+  // Rich crimson-red fabric base with subtle weave shading
+  ctx.fillStyle = '#c81e1e';
+  ctx.fillRect(0, 0, 512, 512);
+  for (let y = 0; y < 512; y += 8) {
+    ctx.fillStyle = y % 16 === 0 ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.05)';
+    ctx.fillRect(0, y, 512, 4);
+  }
+  // Collar & hem crisp white trim
+  ctx.fillStyle = '#fef2f2';
+  ctx.fillRect(0, 0, 512, 18);
+  ctx.fillRect(0, 488, 512, 24);
+
+  // Bold white "BETA TESTER" lettering
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#7f1d1d';
+  ctx.fillRect(48, 136, 416, 210);
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(48, 136, 416, 210);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 88px sans-serif';
+  ctx.fillText('BETA', 256, 206);
+  ctx.font = 'bold 76px sans-serif';
+  ctx.fillText('TESTER', 256, 294);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  cachedShirtTex = tex;
+  return tex;
+}
+
+function getAdminBadgeTexture(): THREE.CanvasTexture {
+  if (cachedAdminBadgeTex) return cachedAdminBadgeTex;
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+
+  // High-contrast pure black & white enamel badge
+  ctx.fillStyle = '#09090b';
+  ctx.fillRect(0, 0, 256, 128);
+
+  // White checkered/diagonal corners & double border
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(8, 8, 240, 112);
+  ctx.fillStyle = '#09090b';
+  ctx.fillRect(15, 15, 226, 98);
+
+  // Crisp B&W pixel corner pips
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(22, 22, 12, 12);
+  ctx.fillRect(222, 22, 12, 12);
+  ctx.fillRect(22, 94, 12, 12);
+  ctx.fillRect(222, 94, 12, 12);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 54px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('AdMiN', 128, 66);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  cachedAdminBadgeTex = tex;
+  return tex;
+}
 
 export function createGorillaRig(
   baseColorHex: number,
@@ -38,6 +131,8 @@ export function createGorillaRig(
     withPointLight?: boolean;
     hideHead?: boolean;
     withWristWatch?: boolean;
+    withFlashlight?: boolean;
+    withFlashlightSpot?: boolean;
     furTexture?: THREE.Texture;
   } = {},
 ): GorillaRig {
@@ -48,135 +143,221 @@ export function createGorillaRig(
   const furMat = new THREE.MeshStandardMaterial({
     color: baseColorHex,
     map: options.furTexture ?? null,
-    roughness: 0.85,
-    metalness: 0.04,
+    roughness: 0.82,
+    metalness: 0.05,
+    flatShading: true,
+  });
+
+  const furAccentMat = new THREE.MeshStandardMaterial({
+    color: baseColorHex,
+    map: options.furTexture ?? null,
+    roughness: 0.88,
+    metalness: 0.03,
     flatShading: true,
   });
 
   const skinMat = new THREE.MeshStandardMaterial({
-    color: 0x25282e,
-    roughness: 0.65,
-    metalness: 0.08,
+    color: 0x20242c,
+    roughness: 0.62,
+    metalness: 0.1,
     flatShading: true,
   });
 
   const handMat = new THREE.MeshStandardMaterial({
     color: baseColorHex,
     map: options.furTexture ?? null,
-    roughness: 0.78,
-    metalness: 0.05,
+    roughness: 0.76,
+    metalness: 0.06,
     flatShading: true,
   });
 
   const leftEyeMat = new THREE.MeshStandardMaterial({
-    color: 0xe2e8f0,
+    color: 0xf1f5f9,
     emissive: 0x111111,
-    roughness: 0.25,
-    metalness: 0.1,
+    roughness: 0.2,
+    metalness: 0.12,
   });
   const rightEyeMat = leftEyeMat.clone();
 
-  // 1. Primary silhouette: Faceted low-poly Gorilla torso (tapered rounded-bottom ape body, no legs!)
-  const torsoGeo = new THREE.CylinderGeometry(0.31, 0.23, 0.68, 8, 2);
+  // 1. Upgraded Multi-Layered Star Torso (athletic sculpted upper back, chest plates, rounded lower base)
+  const torsoGeo = new THREE.CylinderGeometry(0.305, 0.215, 0.66, 10, 2);
   const torsoMesh = new THREE.Mesh(torsoGeo, furMat);
-  torsoMesh.position.set(0, 0.06, 0);
-  torsoMesh.scale.set(1.16, 1.0, 0.92);
-  torsoMesh.rotation.x = 0.14;
+  torsoMesh.position.set(0, 0.05, 0);
+  torsoMesh.scale.set(1.18, 1.0, 0.9);
+  torsoMesh.rotation.x = 0.12;
   torsoMesh.castShadow = true;
   torsoMesh.receiveShadow = true;
   bodyPivot.add(torsoMesh);
 
-  // Rounded base cap for clean floating ape silhouette
-  const pelvisCap = new THREE.Mesh(new THREE.DodecahedronGeometry(0.24, 0), furMat);
-  pelvisCap.position.set(0, -0.22, 0.02);
+  // Rounded pelvis & lower fur cap
+  const pelvisCap = new THREE.Mesh(new THREE.DodecahedronGeometry(0.23, 0), furMat);
+  pelvisCap.position.set(0, -0.23, 0.02);
   pelvisCap.scale.set(1.1, 0.72, 0.9);
   pelvisCap.castShadow = true;
   torsoMesh.add(pelvisCap);
 
-  // Subtle sternum/pec fur accent
-  const chestGeo = new THREE.DodecahedronGeometry(0.22, 0);
-  const chestMesh = new THREE.Mesh(chestGeo, furMat);
-  chestMesh.position.set(0, 0.14, -0.11);
-  chestMesh.scale.set(1.18, 0.86, 0.65);
+  // Sculpted pectoral chest plates + upper back trapezius ridge
+  const chestGeo = new THREE.DodecahedronGeometry(0.225, 0);
+  const chestMesh = new THREE.Mesh(chestGeo, furAccentMat);
+  chestMesh.position.set(0, 0.14, -0.115);
+  chestMesh.scale.set(1.22, 0.85, 0.64);
   chestMesh.castShadow = true;
   bodyPivot.add(chestMesh);
 
-  // 2. Faceted Low-Poly Head (NO VR headset — clean sculpted face, brow, snout & ears)
+  const upperBackRidge = new THREE.Mesh(new THREE.DodecahedronGeometry(0.2, 0), furAccentMat);
+  upperBackRidge.position.set(0, 0.19, 0.12);
+  upperBackRidge.scale.set(1.18, 0.76, 0.58);
+  torsoMesh.add(upperBackRidge);
+
+  // Neck fur collar
+  const neckRuff = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 0.12, 8), furMat);
+  neckRuff.position.set(0, 0.37, -0.02);
+  torsoMesh.add(neckRuff);
+
+  // Rare Player-Only Cosmetic #1: Red "BETA TESTER" Shirt
+  const shirtGroup = new THREE.Group();
+  shirtGroup.visible = false;
+  bodyPivot.add(shirtGroup);
+
+  const shirtRedMat = new THREE.MeshStandardMaterial({
+    color: 0xdc2626,
+    roughness: 0.72,
+    metalness: 0.05,
+    flatShading: true,
+  });
+  const shirtLabelMat = new THREE.MeshStandardMaterial({
+    map: getBetaTesterShirtTexture(),
+    roughness: 0.65,
+    metalness: 0.04,
+  });
+
+  // Main red tee shell hugging torso
+  const shirtBody = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.325, 0.245, 0.56, 10),
+    shirtRedMat,
+  );
+  shirtBody.position.set(0, 0.08, -0.01);
+  shirtBody.scale.set(1.2, 1.0, 0.94);
+  shirtBody.rotation.x = 0.12;
+  shirtBody.castShadow = true;
+  shirtGroup.add(shirtBody);
+
+  // Crisp front chest graphic ("BETA TESTER" in white on red)
+  const shirtFrontPrint = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.34), shirtLabelMat);
+  shirtFrontPrint.position.set(0, 0.12, -0.295);
+  shirtFrontPrint.rotation.y = Math.PI; // Face -Z forward
+  shirtFrontPrint.rotation.x = 0.12;
+  shirtGroup.add(shirtFrontPrint);
+
+  // Crisp back graphic ("BETA TESTER" in white on red)
+  const shirtBackPrint = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.34), shirtLabelMat);
+  shirtBackPrint.position.set(0, 0.14, 0.285);
+  shirtBackPrint.rotation.x = -0.12;
+  shirtGroup.add(shirtBackPrint);
+
+  // Short sleeves covering upper deltoids
+  for (const side of [-1, 1] as const) {
+    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.135, 0.12, 0.22, 8), shirtRedMat);
+    sleeve.position.set(side * 0.36, 0.24, -0.02);
+    sleeve.rotation.z = side * 0.42;
+    sleeve.castShadow = true;
+    shirtGroup.add(sleeve);
+  }
+
+  // Rare Player-Only Cosmetic #2: Black-and-White "AdMiN" Chest Badge
+  const badgeMat = new THREE.MeshStandardMaterial({
+    map: getAdminBadgeTexture(),
+    emissive: 0xffffff,
+    emissiveMap: getAdminBadgeTexture(),
+    emissiveIntensity: 0.25,
+    roughness: 0.35,
+    metalness: 0.3,
+  });
+  const badgeMesh = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.082, 0.022), badgeMat);
+  // Placed cleanly on upper-left chest so it's visible on front AND when looking down!
+  badgeMesh.position.set(-0.17, 0.28, -0.285);
+  badgeMesh.rotation.set(-0.18, Math.PI - 0.14, 0);
+  badgeMesh.visible = false;
+  bodyPivot.add(badgeMesh);
+
+  // 2. Upgraded Faceted Star Head (sculpted brow, cheek ridges, glowing eye glints, ears)
   const headGroup = new THREE.Group();
-  headGroup.position.set(0, 0.5, -0.05);
+  headGroup.position.set(0, 0.51, -0.05);
   if (options.hideHead) {
     headGroup.visible = false;
   }
   bodyPivot.add(headGroup);
 
-  const cranium = new THREE.Mesh(new THREE.DodecahedronGeometry(0.215, 0), furMat);
-  cranium.scale.set(0.96, 1.08, 1.02);
+  const cranium = new THREE.Mesh(new THREE.DodecahedronGeometry(0.22, 0), furMat);
+  cranium.scale.set(0.98, 1.08, 1.04);
   cranium.castShadow = true;
   headGroup.add(cranium);
 
-  // Dark sculpted face mask + brow ridge
-  const faceMask = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.18, 0.12), skinMat);
+  // Hair crest tuft on crown for distinct silhouette
+  const crownTuft = new THREE.Mesh(new THREE.ConeGeometry(0.085, 0.14, 5), furAccentMat);
+  crownTuft.position.set(0, 0.24, 0.02);
+  crownTuft.rotation.x = -0.22;
+  headGroup.add(crownTuft);
+
+  const faceMask = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.18, 0.12), skinMat);
   faceMask.position.set(0, -0.01, -0.145);
   headGroup.add(faceMask);
 
-  const brow = new THREE.Mesh(new THREE.BoxGeometry(0.29, 0.065, 0.14), skinMat);
-  brow.position.set(0, 0.075, -0.15);
+  const brow = new THREE.Mesh(new THREE.BoxGeometry(0.31, 0.068, 0.15), skinMat);
+  brow.position.set(0, 0.078, -0.152);
   brow.castShadow = true;
   headGroup.add(brow);
 
-  // Sculpted Gorilla muzzle & jaw
-  const snout = new THREE.Mesh(new THREE.DodecahedronGeometry(0.115, 0), skinMat);
-  snout.position.set(0, -0.07, -0.185);
-  snout.scale.set(1.08, 0.78, 0.82);
+  const snout = new THREE.Mesh(new THREE.DodecahedronGeometry(0.118, 0), skinMat);
+  snout.position.set(0, -0.072, -0.19);
+  snout.scale.set(1.12, 0.78, 0.85);
   headGroup.add(snout);
 
-  // Nose nostrils ridge
-  const nose = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.04, 0.05), skinMat);
-  nose.position.set(0, -0.02, -0.235);
+  const nose = new THREE.Mesh(new THREE.BoxGeometry(0.082, 0.042, 0.055), skinMat);
+  nose.position.set(0, -0.018, -0.242);
   headGroup.add(nose);
 
-  // Ears
-  const earGeo = new THREE.DodecahedronGeometry(0.055, 0);
+  const earGeo = new THREE.DodecahedronGeometry(0.06, 0);
   const leftEar = new THREE.Mesh(earGeo, skinMat);
-  leftEar.position.set(-0.2, 0.02, 0.01);
-  leftEar.scale.set(0.45, 0.9, 0.8);
+  leftEar.position.set(-0.205, 0.02, 0.01);
+  leftEar.scale.set(0.45, 0.92, 0.82);
   headGroup.add(leftEar);
 
   const rightEar = new THREE.Mesh(earGeo, skinMat);
-  rightEar.position.set(0.2, 0.02, 0.01);
-  rightEar.scale.set(0.45, 0.9, 0.8);
+  rightEar.position.set(0.205, 0.02, 0.01);
+  rightEar.scale.set(0.45, 0.92, 0.82);
   headGroup.add(rightEar);
 
-  // Expressive Eyes
-  const eyeGeo = new THREE.BoxGeometry(0.052, 0.04, 0.03);
+  const eyeGeo = new THREE.BoxGeometry(0.056, 0.042, 0.032);
   const leftEye = new THREE.Mesh(eyeGeo, leftEyeMat);
-  leftEye.position.set(-0.068, 0.025, -0.205);
+  leftEye.position.set(-0.07, 0.026, -0.208);
   headGroup.add(leftEye);
 
   const rightEye = new THREE.Mesh(eyeGeo, rightEyeMat);
-  rightEye.position.set(0.068, 0.025, -0.205);
+  rightEye.position.set(0.07, 0.026, -0.208);
   headGroup.add(rightEye);
 
-  const pupilMat = new THREE.MeshStandardMaterial({ color: 0x0b0d11, roughness: 0.2 });
-  const pupilGeo = new THREE.BoxGeometry(0.026, 0.028, 0.02);
+  const pupilMat = new THREE.MeshStandardMaterial({ color: 0x090b10, roughness: 0.15 });
+  const pupilGeo = new THREE.BoxGeometry(0.028, 0.03, 0.02);
   const leftPupil = new THREE.Mesh(pupilGeo, pupilMat);
-  leftPupil.position.set(0, 0, -0.014);
+  leftPupil.position.set(0, 0, -0.015);
   leftEye.add(leftPupil);
   const rightPupil = new THREE.Mesh(pupilGeo, pupilMat);
-  rightPupil.position.set(0, 0, -0.014);
+  rightPupil.position.set(0, 0, -0.015);
   rightEye.add(rightPupil);
 
-  // 3 & 4. Faceted Low-Poly Arms & Splayed-Finger Knuckle Hands
+  // 3. Sculpted Arms, Pauldron Shoulders, Elbow Guards & Detailed Hands
   const buildArm = (side: -1 | 1) => {
     const shoulderPivot = new THREE.Group();
-    shoulderPivot.position.set(side * 0.35, 0.26, -0.02);
+    shoulderPivot.position.set(side * 0.36, 0.24, -0.02);
     bodyPivot.add(shoulderPivot);
 
-    const shoulderCap = new THREE.Mesh(new THREE.DodecahedronGeometry(0.115, 0), furMat);
+    const shoulderCap = new THREE.Mesh(new THREE.DodecahedronGeometry(0.12, 0), furAccentMat);
+    shoulderCap.scale.set(1.05, 0.95, 1.05);
     shoulderCap.castShadow = true;
     shoulderPivot.add(shoulderCap);
 
-    const upperArm = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.088, 0.44, 7), furMat);
+    const upperArm = new THREE.Mesh(new THREE.CylinderGeometry(0.106, 0.088, 0.44, 8), furMat);
     upperArm.position.set(0, -0.22, 0);
     upperArm.castShadow = true;
     shoulderPivot.add(upperArm);
@@ -185,28 +366,34 @@ export function createGorillaRig(
     elbowPivot.position.set(0, -0.44, 0);
     shoulderPivot.add(elbowPivot);
 
-    const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.076, 0.44, 7), furMat);
+    const elbowJoint = new THREE.Mesh(new THREE.DodecahedronGeometry(0.085, 0), furAccentMat);
+    elbowPivot.add(elbowJoint);
+
+    const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.098, 0.076, 0.44, 8), furMat);
     forearm.position.set(0, -0.22, 0);
     forearm.castShadow = true;
     elbowPivot.add(forearm);
 
-    const handMesh = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.125, 0.15), handMat);
+    const wristCuff = new THREE.Mesh(new THREE.CylinderGeometry(0.078, 0.074, 0.045, 8), skinMat);
+    wristCuff.position.set(0, -0.41, 0);
+    elbowPivot.add(wristCuff);
+
+    const handMesh = new THREE.Mesh(new THREE.BoxGeometry(0.145, 0.125, 0.155), handMat);
     handMesh.position.set(0, -0.46, -0.02);
     handMesh.castShadow = true;
     elbowPivot.add(handMesh);
 
-    // 3 articulated low-poly fingers + thumb (matching the splayed hands in the reference!)
-    const fingerGeo = new THREE.BoxGeometry(0.032, 0.105, 0.036);
+    const fingerGeo = new THREE.BoxGeometry(0.032, 0.108, 0.036);
     for (let f = -1; f <= 1; f++) {
       const finger = new THREE.Mesh(fingerGeo, skinMat);
-      finger.position.set(f * 0.044, -0.535, -0.045);
+      finger.position.set(f * 0.045, -0.535, -0.046);
       finger.rotation.x = 0.28;
       finger.castShadow = true;
       elbowPivot.add(finger);
     }
 
-    const thumb = new THREE.Mesh(new THREE.BoxGeometry(0.034, 0.085, 0.036), skinMat);
-    thumb.position.set(-side * 0.085, -0.47, -0.05);
+    const thumb = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.088, 0.036), skinMat);
+    thumb.position.set(-side * 0.088, -0.47, -0.05);
     thumb.rotation.z = side * 0.65;
     elbowPivot.add(thumb);
 
@@ -218,7 +405,7 @@ export function createGorillaRig(
 
   let lavaLight: THREE.PointLight | null = null;
   if (options.withPointLight) {
-    lavaLight = new THREE.PointLight(0xff6a1a, 0, 7, 2);
+    lavaLight = new THREE.PointLight(0xff6a1a, 0, 8, 2);
     lavaLight.position.set(0, 0.3, -0.2);
     bodyPivot.add(lavaLight);
   }
@@ -227,27 +414,95 @@ export function createGorillaRig(
   if (options.withWristWatch) {
     const watchCanvas = document.createElement('canvas');
     watchCanvas.width = 256;
-    watchCanvas.height = 128;
+    watchCanvas.height = 144;
     const watchCtx = watchCanvas.getContext('2d')!;
     const watchTex = new THREE.CanvasTexture(watchCanvas);
     watchTex.colorSpace = THREE.SRGBColorSpace;
 
     const bezelMat = new THREE.MeshStandardMaterial({
-      color: 0x1e2521,
-      roughness: 0.4,
-      metalness: 0.65,
+      color: 0x181c20,
+      roughness: 0.35,
+      metalness: 0.72,
     });
-    const watchBody = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.065, 0.028), bezelMat);
-    watchBody.position.set(0, -0.35, 0.072);
-    watchBody.rotation.x = -0.35;
+    const watchBody = new THREE.Mesh(new THREE.BoxGeometry(0.122, 0.078, 0.03), bezelMat);
+    watchBody.position.set(0, -0.34, 0.078);
+    watchBody.rotation.x = -0.38;
     leftArm.elbowPivot.add(watchBody);
 
     const screenMat = new THREE.MeshBasicMaterial({ map: watchTex });
-    const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.095, 0.052), screenMat);
-    screen.position.set(0, 0, 0.015);
+    const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.106, 0.062), screenMat);
+    screen.position.set(0, 0, 0.016);
     watchBody.add(screen);
 
     wristWatch = { canvas: watchCanvas, ctx: watchCtx, texture: watchTex };
+  }
+
+  let flashlightPivot: THREE.Group | null = null;
+  let flashlightLensMat: THREE.MeshStandardMaterial | null = null;
+  let flashlightBeamMesh: THREE.Mesh | null = null;
+  let flashlightSpot: THREE.SpotLight | null = null;
+  let flashlightFill: THREE.PointLight | null = null;
+
+  if (options.withFlashlight || options.withFlashlightSpot) {
+    flashlightPivot = new THREE.Group();
+    flashlightPivot.position.set(0.36, -0.35, -0.35);
+    root.add(flashlightPivot);
+
+    const torchBodyMat = new THREE.MeshStandardMaterial({
+      color: 0x1e2028,
+      roughness: 0.4,
+      metalness: 0.65,
+      flatShading: true,
+    });
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.024, 0.22, 8), torchBodyMat);
+    barrel.rotation.x = Math.PI / 2;
+    barrel.position.set(0, 0, -0.05);
+    flashlightPivot.add(barrel);
+
+    const headBezel = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.034, 0.055, 8), torchBodyMat);
+    headBezel.rotation.x = Math.PI / 2;
+    headBezel.position.set(0, 0, -0.17);
+    flashlightPivot.add(headBezel);
+
+    flashlightLensMat = new THREE.MeshStandardMaterial({
+      color: 0xfef9c3,
+      emissive: 0xfff3c4,
+      emissiveIntensity: 0,
+      roughness: 0.15,
+    });
+    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.038, 10), flashlightLensMat);
+    lens.position.set(0, 0, -0.199);
+    lens.rotation.y = Math.PI;
+    flashlightPivot.add(lens);
+
+    // Subtle visible cone of light in fog/darkness pointing -Z
+    const beamGeo = new THREE.ConeGeometry(0.95, 4.4, 12, 1, true);
+    beamGeo.translate(0, -2.2, 0);
+    beamGeo.rotateX(-Math.PI / 2);
+    const beamMat = new THREE.MeshBasicMaterial({
+      color: 0xfff5d6,
+      transparent: true,
+      opacity: 0.12,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    flashlightBeamMesh = new THREE.Mesh(beamGeo, beamMat);
+    flashlightBeamMesh.position.set(0, 0, -0.2);
+    flashlightBeamMesh.visible = false;
+    flashlightPivot.add(flashlightBeamMesh);
+
+    if (options.withFlashlightSpot) {
+      flashlightSpot = new THREE.SpotLight(0xfff4d6, 0, 34, 0.48, 0.52, 1.25);
+      flashlightSpot.position.set(0, 0, -0.18);
+      flashlightSpot.target.position.set(0, 0, -10);
+      flashlightPivot.add(flashlightSpot);
+      flashlightPivot.add(flashlightSpot.target);
+
+      flashlightFill = new THREE.PointLight(0xfff1cf, 0, 5.2, 1.6);
+      flashlightFill.position.set(0, 0, -0.35);
+      flashlightPivot.add(flashlightFill);
+    }
   }
 
   const rig: GorillaRig = {
@@ -256,6 +511,8 @@ export function createGorillaRig(
     headGroup,
     torsoMesh,
     chestMesh,
+    shirtGroup,
+    badgeMesh,
     leftShoulderPivot: leftArm.shoulderPivot,
     leftElbowPivot: leftArm.elbowPivot,
     leftHandMesh: leftArm.handMesh,
@@ -269,10 +526,55 @@ export function createGorillaRig(
     handMat,
     lavaLight,
     wristWatch,
+    flashlightPivot,
+    flashlightLensMat,
+    flashlightBeamMesh,
+    flashlightSpot,
+    flashlightFill,
   };
 
   setGorillaAppearance(rig, baseColorHex, false);
   return rig;
+}
+
+export function poseGorillaFlashlight(
+  rig: GorillaRig,
+  on: boolean,
+  handWorldPos: THREE.Vector3,
+  aimDirWorld: THREE.Vector3,
+) {
+  if (!rig.flashlightPivot) return;
+  rig.root.updateMatrixWorld(true);
+  _targetLocal.copy(handWorldPos);
+  rig.root.worldToLocal(_targetLocal);
+  rig.flashlightPivot.position.copy(_targetLocal);
+
+  rig.root.getWorldQuaternion(_rootInvQuat).invert();
+  _localAim.copy(aimDirWorld);
+  if (_localAim.lengthSq() < 0.0001) {
+    _localAim.set(0, 0, -1);
+  } else {
+    _localAim.normalize().applyQuaternion(_rootInvQuat).normalize();
+  }
+  rig.flashlightPivot.quaternion.setFromUnitVectors(_negZ, _localAim);
+
+  if (rig.flashlightLensMat) {
+    rig.flashlightLensMat.emissiveIntensity = on ? 2.4 : 0;
+  }
+  if (rig.flashlightBeamMesh) {
+    rig.flashlightBeamMesh.visible = on;
+  }
+  if (rig.flashlightSpot) {
+    rig.flashlightSpot.intensity = on ? 24 : 0;
+  }
+  if (rig.flashlightFill) {
+    rig.flashlightFill.intensity = on ? 1.45 : 0;
+  }
+}
+
+export function setGorillaCosmetics(rig: GorillaRig, shirt: StarShirt, badge: StarBadge) {
+  rig.shirtGroup.visible = shirt === 'beta_tester';
+  rig.badgeMesh.visible = badge === 'admin';
 }
 
 export function updateWristWatch(
@@ -280,28 +582,152 @@ export function updateWristWatch(
   speed: number,
   altitude: number,
   isLava: boolean,
-  modeLabel: string,
+  mode: GameMode,
+  loudness = 0,
+  tooLoud = false,
+  opts?: {
+    timeLeftSec?: number;
+    survivorsLeft?: number;
+    totalPlayers?: number;
+    winnerNames?: string[];
+    showWinnerPopup?: boolean;
+  },
 ) {
   if (!rig.wristWatch) return;
   const { ctx, texture } = rig.wristWatch;
-  ctx.fillStyle = isLava ? '#2c1108' : '#0f1914';
-  ctx.fillRect(0, 0, 256, 128);
+  const isTag = mode === 'tag';
 
-  ctx.strokeStyle = isLava ? '#ff6a1a' : '#f59e0b';
+  // Winner Popup across the wrist watch when someone lives through the 2:00 Tag timer!
+  if (isTag && opts?.showWinnerPopup && opts.winnerNames && opts.winnerNames.length > 0) {
+    ctx.fillStyle = '#062014';
+    ctx.fillRect(0, 0, 256, 144);
+
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 5;
+    ctx.strokeRect(4, 4, 248, 136);
+
+    ctx.fillStyle = '#fbbf24';
+    ctx.font = 'bold 17px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('SURVIVED THE TIMER!', 128, 28);
+
+    ctx.fillStyle = '#6ee7b7';
+    ctx.font = 'bold 13px monospace';
+    ctx.fillText('WINNERS:', 128, 49);
+
+    const names = opts.winnerNames;
+    ctx.fillStyle = '#ffffff';
+    if (names.length <= 2) {
+      ctx.font = 'bold 21px sans-serif';
+      names.forEach((n, idx) => {
+        ctx.fillText(n.slice(0, 14), 128, 82 + idx * 30);
+      });
+    } else {
+      ctx.font = 'bold 16px sans-serif';
+      const line1 = names.slice(0, 2).join(', ');
+      const line2 =
+        names.length > 4
+          ? `${names.slice(2, 4).join(', ')} +${names.length - 4}`
+          : names.slice(2, 4).join(', ');
+      ctx.fillText(line1.slice(0, 22), 128, 80);
+      if (line2) ctx.fillText(line2.slice(0, 22), 128, 108);
+    }
+
+    ctx.textAlign = 'left';
+    texture.needsUpdate = true;
+    return;
+  }
+
+  ctx.fillStyle = tooLoud ? '#3b0909' : isLava ? '#2c1108' : '#0c1512';
+  ctx.fillRect(0, 0, 256, 144);
+
+  ctx.strokeStyle = tooLoud ? '#ef4444' : isLava ? '#ff6a1a' : isTag ? '#10b981' : '#f59e0b';
   ctx.lineWidth = 4;
-  ctx.strokeRect(4, 4, 248, 120);
+  ctx.strokeRect(4, 4, 248, 136);
 
-  ctx.fillStyle = isLava ? '#fb923c' : '#fbbf24';
-  ctx.font = 'bold 20px sans-serif';
-  ctx.fillText(isLava ? 'LAVA STAR' : modeLabel.toUpperCase(), 16, 34);
+  if (isTag) {
+    // Top-left: Countdown Timer | Top-right: How many people are left
+    const sec = Math.max(0, Math.floor(opts?.timeLeftSec ?? 120));
+    const tStr = `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
+    const leftCount = opts?.survivorsLeft ?? 0;
 
-  ctx.fillStyle = '#f5f5f4';
-  ctx.font = 'bold 34px monospace';
-  ctx.fillText(`${speed.toFixed(1)} m/s`, 16, 78);
+    ctx.fillStyle = sec <= 15 ? '#fca5a5' : '#fbbf24';
+    ctx.font = 'bold 24px monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(tStr, 14, 31);
 
-  ctx.fillStyle = '#a8a29e';
-  ctx.font = '20px monospace';
-  ctx.fillText(`ALT ${altitude.toFixed(1)} m`, 16, 108);
+    ctx.fillStyle = leftCount <= 2 ? '#fb923c' : '#6ee7b7';
+    ctx.font = 'bold 18px monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText(`${leftCount} LEFT`, 242, 29);
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#f5f5f4';
+    ctx.font = 'bold 25px monospace';
+    ctx.fillText(`${speed.toFixed(1)} m/s`, 14, 64);
+
+    ctx.fillStyle = isLava ? '#fb923c' : '#a7f3d0';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(isLava ? 'LAVA' : 'TAG RUNNER', 242, 62);
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#a8a29e';
+    ctx.font = '16px monospace';
+    ctx.fillText(`ALT ${altitude.toFixed(1)} m`, 14, 88);
+  } else {
+    // Shadow Hunt: No timer! Show Loudness / Voice state prominently
+    ctx.fillStyle = tooLoud ? '#fca5a5' : isLava ? '#fb923c' : '#ef4444';
+    ctx.font = 'bold 17px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(isLava ? 'CAUGHT' : 'SHADOW HUNT', 14, 28);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText('NO TIMER', 242, 27);
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#f5f5f4';
+    ctx.font = 'bold 27px monospace';
+    ctx.fillText(`${speed.toFixed(1)} m/s`, 14, 62);
+
+    ctx.fillStyle = '#a8a29e';
+    ctx.font = '17px monospace';
+    ctx.fillText(`ALT ${altitude.toFixed(1)} m`, 14, 86);
+  }
+
+  // Loudness / Noise Meter Bar
+  const barX = 14;
+  const barY = 104;
+  const barW = 228;
+  const barH = 22;
+  ctx.fillStyle = '#18181b';
+  ctx.fillRect(barX, barY, barW, barH);
+
+  const clampedLoud = Math.max(0, Math.min(1, loudness));
+  const segs = 12;
+  const filled = Math.round(clampedLoud * segs);
+  const segW = (barW - 8) / segs;
+  for (let i = 0; i < segs; i++) {
+    const active = i < filled;
+    if (!active) {
+      ctx.fillStyle = '#27272a';
+    } else if (i >= 8) {
+      ctx.fillStyle = '#ef4444';
+    } else if (i >= 5) {
+      ctx.fillStyle = '#f59e0b';
+    } else {
+      ctx.fillStyle = '#10b981';
+    }
+    ctx.fillRect(barX + 4 + i * segW + 1, barY + 3, segW - 2, barH - 6);
+  }
+
+  ctx.fillStyle = tooLoud ? '#fecaca' : '#d6d3d1';
+  ctx.font = 'bold 14px monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText(tooLoud ? 'TOO LOUD!' : clampedLoud > 0.2 ? 'NOISE' : 'QUIET', 240, 88);
+  ctx.textAlign = 'left';
 
   texture.needsUpdate = true;
 }
@@ -335,7 +761,7 @@ export function setGorillaAppearance(rig: GorillaRig, baseColorHex: number, isLa
     rig.furMat.emissive.setHex(0x000000);
     rig.furMat.emissiveIntensity = 0;
 
-    rig.skinMat.color.setHex(0x25282e);
+    rig.skinMat.color.setHex(0x20242c);
     rig.skinMat.emissive.setHex(0x000000);
     rig.skinMat.emissiveIntensity = 0;
 
@@ -343,12 +769,12 @@ export function setGorillaAppearance(rig: GorillaRig, baseColorHex: number, isLa
     rig.handMat.emissive.setHex(0x000000);
     rig.handMat.emissiveIntensity = 0;
 
-    rig.leftEyeMat.color.setHex(0xe2e8f0);
+    rig.leftEyeMat.color.setHex(0xf1f5f9);
     rig.leftEyeMat.emissive.setHex(0x111111);
-    rig.leftEyeMat.emissiveIntensity = 0.1;
-    rig.rightEyeMat.color.setHex(0xe2e8f0);
+    rig.leftEyeMat.emissiveIntensity = 0.12;
+    rig.rightEyeMat.color.setHex(0xf1f5f9);
     rig.rightEyeMat.emissive.setHex(0x111111);
-    rig.rightEyeMat.emissiveIntensity = 0.1;
+    rig.rightEyeMat.emissiveIntensity = 0.12;
 
     if (rig.lavaLight) {
       rig.lavaLight.intensity = 0;
@@ -373,7 +799,7 @@ export function poseGorillaArmToWorldTarget(
   const dist = Math.max(0.18, Math.min(0.88, _armDir.length()));
   _armDir.normalize();
 
-  _quat.setFromUnitVectors(new THREE.Vector3(0, -1, 0), _armDir);
+  _quat.setFromUnitVectors(_downAxis, _armDir);
   shoulder.quaternion.copy(_quat);
 
   const reachRatio = Math.max(0.25, Math.min(1, dist / 0.88));

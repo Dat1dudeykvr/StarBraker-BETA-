@@ -3,7 +3,7 @@ import { soundEngine } from './audio';
 import { LocomotionStyle, SurfaceType } from './types';
 import { CanopyWorld } from './world';
 
-const VEL_HISTORY_LEN = 6;
+const VEL_HISTORY_LEN = 5;
 
 export interface HandState {
   planted: boolean;
@@ -16,6 +16,7 @@ export interface HandState {
   surfaceNormal: THREE.Vector3;
   restLocalOffset: THREE.Vector3;
   prevVrLocalPos: THREE.Vector3;
+  smoothedVrLocalPos: THREE.Vector3;
   vrVelHistory: THREE.Vector3[];
   vrVelIndex: number;
   vrAvgVelocity: THREE.Vector3;
@@ -55,22 +56,21 @@ export interface VrInputFrame {
   headLocalYaw: number;
   left: VrControllerSample;
   right: VrControllerSample;
-  moveStickX: number;
-  moveStickY: number;
   turnStickX: number;
 }
 
 const GRAVITY = 15.2;
 const BODY_RADIUS = 0.34;
-const HAND_RADIUS = 0.14;
+const HAND_RADIUS = 0.145;
 const DESKTOP_REACH = 2.35;
 const MAX_SPEED = 20.0;
 const MAX_ALTITUDE = 50.0;
 const MAX_ARM_TETHER = 1.28;
-const VR_JUMP_MULTIPLIER = 1.26;
-const VR_MAX_LAUNCH_SPEED = 14.5;
+const VR_JUMP_MULTIPLIER = 1.28;
+const VR_MAX_LAUNCH_SPEED = 14.8;
+const TORSO_BELOW_EYE = 0.46;
+const TORSO_BEHIND_EYE = 0.12;
 
-// Pre-allocated scratch math helpers (zero GC in loop)
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();
 const _aimDir = new THREE.Vector3();
@@ -109,6 +109,7 @@ function createHand(side: -1 | 1): HandState {
     surfaceNormal: new THREE.Vector3(0, 1, 0),
     restLocalOffset: new THREE.Vector3(side * 0.36, -0.26, -0.48),
     prevVrLocalPos: new THREE.Vector3(side * 0.3, 1.0, -0.3),
+    smoothedVrLocalPos: new THREE.Vector3(side * 0.3, 1.0, -0.3),
     vrVelHistory: history,
     vrVelIndex: 0,
     vrAvgVelocity: new THREE.Vector3(),
@@ -123,7 +124,10 @@ export class GorillaLocomotion {
   /** World position of the WebXR local-floor rig origin */
   public rigFloorPos = new THREE.Vector3(0, 9.05, 56.5);
   public velocity = new THREE.Vector3();
+  /** Rig turn offset (snap turns) */
   public rigYaw = 0;
+  /** Full world yaw matching player's head orientation so torso & arms align naturally */
+  public headYaw = 0;
   public leftHand: HandState = createHand(-1);
   public rightHand: HandState = createHand(1);
   public grounded = false;
@@ -139,9 +143,10 @@ export class GorillaLocomotion {
 
   public reset(spawnPos = new THREE.Vector3(0, 10.4, 56.5)) {
     this.bodyPos.copy(spawnPos);
-    this.rigFloorPos.set(spawnPos.x, Math.max(0, spawnPos.y - 1.35), spawnPos.z);
+    this.rigFloorPos.set(spawnPos.x, Math.max(0, spawnPos.y - 1.25), spawnPos.z);
     this.velocity.set(0, 0, 0);
     this.rigYaw = 0;
+    this.headYaw = 0;
     this.leftHand.planted = false;
     this.rightHand.planted = false;
     this.leftHand.slapAnim = 0;
@@ -158,13 +163,14 @@ export class GorillaLocomotion {
     dt: number,
     world: CanopyWorld,
     input: DesktopInputState,
-    locomotionStyle: LocomotionStyle,
+    _locomotionStyle: LocomotionStyle,
     armPowerMultiplier = 1.0,
   ) {
     this.impactEvents.length = 0;
     const clampedDt = Math.min(dt, 0.045);
 
     this.rigYaw = input.yaw;
+    this.headYaw = input.yaw;
     _forward.set(-Math.sin(input.yaw), 0, -Math.cos(input.yaw)).normalize();
     _right.set(Math.cos(input.yaw), 0, -Math.sin(input.yaw)).normalize();
 
@@ -291,7 +297,6 @@ export class GorillaLocomotion {
           hand.planted = false;
         } else {
           hand.worldPos.copy(hand.anchorPoint);
-
           const dragPullUp = input.mouseDeltaY * 0.022 * armPowerMultiplier;
           const dragPullSide = -input.mouseDeltaX * 0.016 * armPowerMultiplier;
           if (Math.abs(dragPullUp) > 0.001 || Math.abs(dragPullSide) > 0.001) {
@@ -308,7 +313,6 @@ export class GorillaLocomotion {
     handleDesktopHand(this.leftHand, input.leftDown, input.prevLeftDown, leftProbe);
     handleDesktopHand(this.rightHand, input.rightDown, input.prevRightDown, rightProbe);
 
-    // Two-handed Power Leap (Spacebar)
     if (input.jumpPressed) {
       const canPush = leftProbe.hit || rightProbe.hit || this.grounded;
       if (canPush) {
@@ -328,9 +332,6 @@ export class GorillaLocomotion {
       }
     }
 
-    // WASD Movement:
-    // - In Gorilla Physics mode: triggers rhythmic alternating Left/Right knuckle-gallops when grounded/touching!
-    // - In Hybrid + Stick mode: smooth directional walk/run + air control + arm-pushing!
     _wishMove.set(0, 0, 0);
     if (input.keys['KeyW'] || input.keys['ArrowUp']) _wishMove.add(_forward);
     if (input.keys['KeyS'] || input.keys['ArrowDown']) _wishMove.sub(_forward);
@@ -342,14 +343,10 @@ export class GorillaLocomotion {
 
     if (_wishMove.lengthSq() > 0.01) {
       _wishMove.normalize();
-      if (locomotionStyle === 'hybrid_stick') {
-        const accel = this.grounded || anyHandPlanted ? 34.0 : 12.0;
-        this.velocity.addScaledVector(_wishMove, accel * armPowerMultiplier * clampedDt);
-      } else if (anyHandPlanted || this.grounded) {
+      if (anyHandPlanted || this.grounded) {
         const accel = anyHandPlanted ? 26.0 : 21.0;
         this.velocity.addScaledVector(_wishMove, accel * armPowerMultiplier * clampedDt);
 
-        // Automatic alternating gorilla knuckle-slaps when moving with WASD on surfaces!
         if (this.grounded && this.gallopTimer <= 0 && !input.leftDown && !input.rightDown) {
           this.gallopTimer = 0.24;
           const hand = this.gallopLeftNext ? this.leftHand : this.rightHand;
@@ -373,9 +370,8 @@ export class GorillaLocomotion {
     }
 
     this.integrateBody(clampedDt, world);
-    this.rigFloorPos.set(this.bodyPos.x, this.bodyPos.y - 1.35, this.bodyPos.z);
+    this.rigFloorPos.set(this.bodyPos.x, this.bodyPos.y - 1.25, this.bodyPos.z);
 
-    // Animate unplanted desktop hands smoothly
     const animateDesktopHand = (hand: HandState, side: -1 | 1) => {
       hand.slapAnim = Math.max(0, hand.slapAnim - clampedDt * 5.5);
       if (!hand.planted) {
@@ -410,7 +406,7 @@ export class GorillaLocomotion {
     dt: number,
     world: CanopyWorld,
     vrInput: VrInputFrame,
-    locomotionStyle: LocomotionStyle,
+    _locomotionStyle: LocomotionStyle,
     armPowerMultiplier = 1.0,
   ) {
     this.impactEvents.length = 0;
@@ -429,15 +425,22 @@ export class GorillaLocomotion {
 
     _rigQuat.setFromAxisAngle(_up, this.rigYaw);
 
-    // Align bodyPos with actual Quest HMD position inside playerRig
+    // 2. Full Head-Aligned Body Offset:
+    // Torso sits cleanly BELOW the HMD (~46cm) and slightly BEHIND eye forward (~12cm)
+    // and rotates with full world head yaw (rigYaw + HMD yaw) so shoulders & arms never hug your ears!
+    this.headYaw = this.rigYaw + vrInput.headLocalYaw;
     _vrHeadOffset.copy(vrInput.headLocalPos).applyQuaternion(_rigQuat);
+    const torsoBackX = Math.sin(this.headYaw) * TORSO_BEHIND_EYE;
+    const torsoBackZ = Math.cos(this.headYaw) * TORSO_BEHIND_EYE;
+    const torsoDropY = Math.max(0.42, vrInput.headLocalPos.y - TORSO_BELOW_EYE);
+
     this.bodyPos.set(
-      this.rigFloorPos.x + _vrHeadOffset.x,
-      this.rigFloorPos.y + Math.max(0.45, vrInput.headLocalPos.y - 0.18),
-      this.rigFloorPos.z + _vrHeadOffset.z,
+      this.rigFloorPos.x + _vrHeadOffset.x + torsoBackX,
+      this.rigFloorPos.y + torsoDropY,
+      this.rigFloorPos.z + _vrHeadOffset.z + torsoBackZ,
     );
 
-    // 2. Process Left & Right Touch Controllers in Exact World Space
+    // 3. Process Left & Right Physical Grip Tracking (Pure Arm-Push Only)
     const processVrHand = (
       hand: HandState,
       sample: VrControllerSample,
@@ -447,33 +450,48 @@ export class GorillaLocomotion {
       if (!sample.active) {
         hand.planted = false;
         hand.inReach = false;
+        this.hasPrevVrSample[key] = false;
         return;
       }
 
-      // Exact world position matching rendered controller inside playerRig
-      _vrWorldHand.copy(sample.localPos).applyQuaternion(_rigQuat).add(this.rigFloorPos);
-
-      // Update 6-frame rolling velocity buffer in rig-local space
-      if (this.hasPrevVrSample[key]) {
-        _vrLocalDelta.copy(sample.localPos).sub(hand.prevVrLocalPos);
-        const slot = hand.vrVelHistory[hand.vrVelIndex];
-        slot.copy(_vrLocalDelta).divideScalar(Math.max(0.004, clampedDt));
-        hand.vrVelIndex = (hand.vrVelIndex + 1) % VEL_HISTORY_LEN;
-      } else {
+      if (!this.hasPrevVrSample[key]) {
         this.hasPrevVrSample[key] = true;
+        hand.smoothedVrLocalPos.copy(sample.localPos);
+        hand.prevVrLocalPos.copy(sample.localPos);
+        for (const v of hand.vrVelHistory) v.set(0, 0, 0);
+      } else {
+        // High-frequency exponential micro-jitter filter + teleport glitch guard
+        const jumpDist = hand.smoothedVrLocalPos.distanceTo(sample.localPos);
+        if (jumpDist > 0.65) {
+          hand.smoothedVrLocalPos.copy(sample.localPos);
+          hand.prevVrLocalPos.copy(sample.localPos);
+          for (const v of hand.vrVelHistory) v.set(0, 0, 0);
+        } else {
+          hand.smoothedVrLocalPos.lerp(sample.localPos, 0.78);
+        }
       }
-      hand.prevVrLocalPos.copy(sample.localPos);
 
+      _vrWorldHand.copy(hand.smoothedVrLocalPos).applyQuaternion(_rigQuat).add(this.rigFloorPos);
+
+      _vrLocalDelta.copy(hand.smoothedVrLocalPos).sub(hand.prevVrLocalPos);
+      const slot = hand.vrVelHistory[hand.vrVelIndex];
+      slot.copy(_vrLocalDelta).divideScalar(Math.max(0.005, clampedDt));
+      hand.vrVelIndex = (hand.vrVelIndex + 1) % VEL_HISTORY_LEN;
+      hand.prevVrLocalPos.copy(hand.smoothedVrLocalPos);
+
+      // Weighted rolling average (favors latest 2 frames for crisp release!)
       hand.vrAvgVelocity.set(0, 0, 0);
+      let weightSum = 0;
       for (let i = 0; i < VEL_HISTORY_LEN; i++) {
-        hand.vrAvgVelocity.add(hand.vrVelHistory[i]);
+        const ageIdx = (hand.vrVelIndex - 1 - i + VEL_HISTORY_LEN) % VEL_HISTORY_LEN;
+        const w = VEL_HISTORY_LEN - i;
+        hand.vrAvgVelocity.addScaledVector(hand.vrVelHistory[ageIdx], w);
+        weightSum += w;
       }
-      hand.vrAvgVelocity.divideScalar(VEL_HISTORY_LEN);
+      hand.vrAvgVelocity.divideScalar(weightSum);
 
-      // Rotate averaged local controller velocity into world space
       _vrReaction.copy(hand.vrAvgVelocity).applyQuaternion(_rigQuat);
 
-      // Resolve hand sphere against world surfaces
       const probePos = _vrWorldHand.clone();
       const res = world.resolveSphere(probePos, HAND_RADIUS, _handNormal, _handContact);
       hand.inReach = res.hit;
@@ -485,43 +503,39 @@ export class GorillaLocomotion {
         hand.surfaceNormal.copy(_handNormal);
         hand.worldPos.copy(probePos);
 
-        // Push bodyPos / rigFloorPos out along penetration so hand cannot sink through floor/walls
         const penPushX = probePos.x - _vrWorldHand.x;
         const penPushY = probePos.y - _vrWorldHand.y;
         const penPushZ = probePos.z - _vrWorldHand.z;
-        this.bodyPos.x += penPushX * 0.55;
-        this.bodyPos.y += penPushY * 0.55;
-        this.bodyPos.z += penPushZ * 0.55;
+        this.bodyPos.x += penPushX * 0.58;
+        this.bodyPos.y += penPushY * 0.58;
+        this.bodyPos.z += penPushZ * 0.58;
 
         const swingSpeed = _vrReaction.length();
 
         if (!wasPlanted && hand.cooldown <= 0) {
           hand.anchorPoint.copy(_handContact);
-          hand.cooldown = 0.065;
-          soundEngine.playHandImpact(res.surface, Math.min(1, Math.max(0.25, swingSpeed / 4.2)));
+          hand.cooldown = 0.06;
+          soundEngine.playHandImpact(res.surface, Math.min(1, Math.max(0.25, swingSpeed / 4.0)));
           this.impactEvents.push({
             position: _handContact.clone(),
             normal: _handNormal.clone(),
             surface: res.surface,
-            intensity: Math.min(1.2, Math.max(0.45, swingSpeed / 4.5)),
+            intensity: Math.min(1.25, Math.max(0.45, swingSpeed / 4.2)),
           });
           if (sample.hapticActuator) {
             void sample.hapticActuator.pulse(Math.min(0.95, 0.25 + swingSpeed * 0.14), 45);
           }
         }
 
-        // Authentic Gorilla Tag Reaction Launch:
-        // Pushing hand down/back against surface transfers inverse velocity to body!
         const gripBonus = sample.gripping ? 1.15 : 1.0;
         const launchScale = VR_JUMP_MULTIPLIER * res.bounceBoost * armPowerMultiplier * gripBonus;
 
-        // Project reaction: push opposite to controller swing
         const desiredVx = -_vrReaction.x * launchScale;
         const desiredVy = -_vrReaction.y * launchScale;
         const desiredVz = -_vrReaction.z * launchScale;
 
-        if (swingSpeed > 0.18) {
-          const blend = sample.gripping ? 0.78 : 0.66;
+        if (swingSpeed > 0.16) {
+          const blend = sample.gripping ? 0.8 : 0.68;
           const nextVx = THREE.MathUtils.lerp(this.velocity.x, desiredVx, blend);
           const nextVy = THREE.MathUtils.lerp(this.velocity.y, desiredVy, blend);
           const nextVz = THREE.MathUtils.lerp(this.velocity.z, desiredVz, blend);
@@ -534,7 +548,6 @@ export class GorillaLocomotion {
             this.velocity.set(nextVx, nextVy, nextVz);
           }
         } else if (sample.gripping) {
-          // Holding grip while planted on a wall/branch holds you steadily!
           this.velocity.multiplyScalar(0.75);
         }
       } else {
@@ -547,31 +560,12 @@ export class GorillaLocomotion {
     processVrHand(this.leftHand, vrInput.left, 'left');
     processVrHand(this.rightHand, vrInput.right, 'right');
 
-    // 3. Optional Meta Quest Left Thumbstick Hybrid Locomotion (when Hybrid + Stick is active)
-    if (
-      locomotionStyle === 'hybrid_stick' &&
-      (Math.abs(vrInput.moveStickX) > 0.14 || Math.abs(vrInput.moveStickY) > 0.14)
-    ) {
-      const totalYaw = this.rigYaw + vrInput.headLocalYaw;
-      _forward.set(-Math.sin(totalYaw), 0, -Math.cos(totalYaw)).normalize();
-      _right.set(Math.cos(totalYaw), 0, -Math.sin(totalYaw)).normalize();
-      _wishMove
-        .set(0, 0, 0)
-        .addScaledVector(_forward, -vrInput.moveStickY)
-        .addScaledVector(_right, vrInput.moveStickX);
-      if (_wishMove.lengthSq() > 0.01) {
-        _wishMove.normalize();
-        const accel = this.grounded ? 30.0 : 12.0;
-        this.velocity.addScaledVector(_wishMove, accel * armPowerMultiplier * clampedDt);
-      }
-    }
-
     // 4. Integrate body physics and keep rigFloorPos synced beneath Quest HMD
     this.integrateBody(clampedDt, world);
     this.rigFloorPos.set(
-      this.bodyPos.x - _vrHeadOffset.x,
-      this.bodyPos.y - Math.max(0.45, vrInput.headLocalPos.y - 0.18),
-      this.bodyPos.z - _vrHeadOffset.z,
+      this.bodyPos.x - _vrHeadOffset.x - torsoBackX,
+      this.bodyPos.y - torsoDropY,
+      this.bodyPos.z - _vrHeadOffset.z - torsoBackZ,
     );
   }
 
@@ -598,12 +592,13 @@ export class GorillaLocomotion {
     for (let s = 0; s < subSteps; s++) {
       this.bodyPos.addScaledVector(this.velocity, subDt);
 
+      const maxRadial = world.getBoundsRadius();
       const radial = Math.hypot(this.bodyPos.x, this.bodyPos.z);
-      if (radial > 68.5) {
+      if (radial > maxRadial) {
         const nx = -this.bodyPos.x / radial;
         const nz = -this.bodyPos.z / radial;
-        this.bodyPos.x = -nx * 68.5;
-        this.bodyPos.z = -nz * 68.5;
+        this.bodyPos.x = -nx * maxRadial;
+        this.bodyPos.z = -nz * maxRadial;
         const vDot = this.velocity.x * nx + this.velocity.z * nz;
         if (vDot < 0) {
           this.velocity.x -= nx * vDot * 1.1;

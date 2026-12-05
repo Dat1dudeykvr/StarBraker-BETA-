@@ -1,10 +1,12 @@
 import * as THREE from 'three';
+import { soundEngine } from './audio';
 import {
   createGorillaRig,
   GorillaRig,
   poseGorillaArmToWorldTarget,
   setGorillaAppearance,
 } from './gorillaRig';
+import { BotSnapshot } from './types';
 import { CanopyWorld } from './world';
 
 export interface GorillaBot {
@@ -34,6 +36,11 @@ const BOT_CONFIGS = [
   { id: 'kodiak', name: 'Kodiak', color: 0x2c5c8f, spawn: new THREE.Vector3(22.0, 3.0, -16.0) },
   { id: 'zephyr', name: 'Zephyr', color: 0x6b3f6e, spawn: new THREE.Vector3(-22.0, 3.0, 15.0) },
   { id: 'ember', name: 'Ember', color: 0x9b542b, spawn: new THREE.Vector3(24.0, 3.0, 22.0) },
+  { id: 'willow', name: 'Willow', color: 0xd9799b, spawn: new THREE.Vector3(-32.0, 3.0, -4.0) },
+  { id: 'cipher', name: 'Cipher', color: 0x4b7bec, spawn: new THREE.Vector3(10.0, 3.0, -34.0) },
+  { id: 'nova', name: 'Nova', color: 0xa55eea, spawn: new THREE.Vector3(-12.0, 3.0, -38.0) },
+  { id: 'pebble', name: 'Pebble', color: 0x778ca3, spawn: new THREE.Vector3(34.0, 3.0, 4.0) },
+  { id: 'sprout', name: 'Sprout', color: 0x20bf6b, spawn: new THREE.Vector3(-30.0, 3.0, 28.0) },
 ];
 
 const _botNormal = new THREE.Vector3();
@@ -46,13 +53,208 @@ const _right = new THREE.Vector3();
 const _probeAhead = new THREE.Vector3();
 const _probeNormal = new THREE.Vector3();
 const _probeContact = new THREE.Vector3();
+const _whiskerPos = new THREE.Vector3();
 const _scratchOff = new THREE.Vector3();
+
+// Huge 176m x 176m Shadow Hunt corridor + 6 doorway + 6 hiding-room navigation graph
+// Matches server.ts & world.ts haunted labyrinth layout!
+const HALLWAY_GRID_X = [-60, -30, 0, 30, 60];
+const HALLWAY_GRID_Z = [-60, -20, 20, 60];
+
+const HIDING_ROOMS = [
+  { cx: -45, cz: 40, doors: [{ x: -60, z: 40 }, { x: -45, z: 60 }] },
+  { cx: 15, cz: 40, doors: [{ x: 0, z: 40 }, { x: 15, z: 60 }] },
+  { cx: -15, cz: 0, doors: [{ x: 0, z: 0 }, { x: -15, z: -20 }] },
+  { cx: 45, cz: 0, doors: [{ x: 30, z: 0 }, { x: 45, z: -20 }] },
+  { cx: -45, cz: -40, doors: [{ x: -30, z: -40 }, { x: -45, z: -20 }] },
+  { cx: 15, cz: -40, doors: [{ x: 0, z: -40 }, { x: 15, z: -20 }] },
+];
+
+const HALLWAY_NODES: THREE.Vector3[] = [];
+const HALLWAY_EDGES: number[][] = [];
+
+function addHallwayNode(x: number, z: number): number {
+  const existing = HALLWAY_NODES.findIndex(
+    (n) => Math.abs(n.x - x) < 0.2 && Math.abs(n.z - z) < 0.2,
+  );
+  if (existing !== -1) return existing;
+  HALLWAY_NODES.push(new THREE.Vector3(x, 1.5, z));
+  HALLWAY_EDGES.push([]);
+  return HALLWAY_NODES.length - 1;
+}
+
+function linkHallwayNodes(a: number, b: number) {
+  if (a === b) return;
+  if (!HALLWAY_EDGES[a].includes(b)) HALLWAY_EDGES[a].push(b);
+  if (!HALLWAY_EDGES[b].includes(a)) HALLWAY_EDGES[b].push(a);
+}
+
+(() => {
+  for (let r = 0; r < HALLWAY_GRID_Z.length; r++) {
+    for (let c = 0; c < HALLWAY_GRID_X.length; c++) {
+      const idx = addHallwayNode(HALLWAY_GRID_X[c], HALLWAY_GRID_Z[r]);
+      if (c > 0) linkHallwayNodes(idx, addHallwayNode(HALLWAY_GRID_X[c - 1], HALLWAY_GRID_Z[r]));
+      if (r > 0) linkHallwayNodes(idx, addHallwayNode(HALLWAY_GRID_X[c], HALLWAY_GRID_Z[r - 1]));
+    }
+  }
+  for (const room of HIDING_ROOMS) {
+    const roomIdx = addHallwayNode(room.cx, room.cz);
+    for (const d of room.doors) {
+      const doorIdx = addHallwayNode(d.x, d.z);
+      linkHallwayNodes(roomIdx, doorIdx);
+      for (let i = 0; i < 20; i++) {
+        const g = HALLWAY_NODES[i];
+        const sameX = Math.abs(g.x - d.x) < 0.2 && Math.abs(g.z - d.z) <= 21;
+        const sameZ = Math.abs(g.z - d.z) < 0.2 && Math.abs(g.x - d.x) <= 16;
+        if (sameX || sameZ) {
+          linkHallwayNodes(doorIdx, i);
+        }
+      }
+    }
+  }
+})();
+
+function nextHallwayStep(fromPos: THREE.Vector3, goalPos: THREE.Vector3): THREE.Vector3 {
+  let startNode = 0;
+  let goalNode = 0;
+  let minS = Infinity;
+  let minG = Infinity;
+  for (let i = 0; i < HALLWAY_NODES.length; i++) {
+    const ds = fromPos.distanceToSquared(HALLWAY_NODES[i]);
+    if (ds < minS) {
+      minS = ds;
+      startNode = i;
+    }
+    const dg = goalPos.distanceToSquared(HALLWAY_NODES[i]);
+    if (dg < minG) {
+      minG = dg;
+      goalNode = i;
+    }
+  }
+  if (startNode === goalNode) return goalPos;
+
+  const visited = new Array<boolean>(HALLWAY_NODES.length).fill(false);
+  const parent = new Array<number>(HALLWAY_NODES.length).fill(-1);
+  const queue: number[] = [startNode];
+  visited[startNode] = true;
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (cur === goalNode) break;
+    for (const next of HALLWAY_EDGES[cur]) {
+      if (!visited[next]) {
+        visited[next] = true;
+        parent[next] = cur;
+        queue.push(next);
+      }
+    }
+  }
+
+  let step = goalNode;
+  while (parent[step] !== -1 && parent[step] !== startNode) {
+    step = parent[step];
+  }
+  return HALLWAY_NODES[step];
+}
+
+function computeNextWaypointOnGraph(
+  fromPos: THREE.Vector3,
+  goalPos: THREE.Vector3,
+  perches: THREE.Vector3[],
+): THREE.Vector3 {
+  if (perches.length === 0) return goalPos;
+  const directDist = fromPos.distanceTo(goalPos);
+  if (directDist < 12.0 && Math.abs(goalPos.y - fromPos.y) < 1.8) {
+    return goalPos;
+  }
+
+  const n = perches.length;
+  let startIdx = 0;
+  let goalIdx = 0;
+  let bestStart = Infinity;
+  let bestGoal = Infinity;
+  for (let i = 0; i < n; i++) {
+    const ds = fromPos.distanceTo(perches[i]) + Math.max(0, perches[i].y - fromPos.y - 3.0) * 4.0;
+    if (ds < bestStart) {
+      bestStart = ds;
+      startIdx = i;
+    }
+    const dg = goalPos.distanceTo(perches[i]);
+    if (dg < bestGoal) {
+      bestGoal = dg;
+      goalIdx = i;
+    }
+  }
+
+  if (startIdx === goalIdx) {
+    return fromPos.distanceTo(perches[goalIdx]) > 3.5 && goalPos.y - fromPos.y > 2.2
+      ? perches[goalIdx]
+      : goalPos;
+  }
+
+  const dist = new Array<number>(n).fill(Infinity);
+  const prev = new Array<number>(n).fill(-1);
+  const visited = new Array<boolean>(n).fill(false);
+  dist[startIdx] = 0;
+
+  for (let iter = 0; iter < n; iter++) {
+    let u = -1;
+    let minD = Infinity;
+    for (let i = 0; i < n; i++) {
+      if (!visited[i] && dist[i] < minD) {
+        minD = dist[i];
+        u = i;
+      }
+    }
+    if (u === -1 || u === goalIdx) break;
+    visited[u] = true;
+
+    for (let v = 0; v < n; v++) {
+      if (visited[v] || u === v) continue;
+      const dy = perches[v].y - perches[u].y;
+      const d = perches[u].distanceTo(perches[v]);
+      if (d <= 30.0 && dy <= 6.5) {
+        const weight = d + Math.max(0, dy) * 1.5;
+        if (dist[u] + weight < dist[v]) {
+          dist[v] = dist[u] + weight;
+          prev[v] = u;
+        }
+      }
+    }
+  }
+
+  let step = goalIdx;
+  if (prev[step] === -1) return goalPos;
+  while (prev[step] !== -1 && prev[step] !== startIdx) {
+    step = prev[step];
+  }
+  const hop = perches[step];
+  return fromPos.distanceTo(hop) < 3.4 ? perches[goalIdx] : hop;
+}
 
 export class BotManager {
   public bots: GorillaBot[] = [];
   private visible = true;
 
+  // Scary Shadow Hunt Horror AI Monster
+  public monsterRig: GorillaRig;
+  public monsterPos = new THREE.Vector3(0, 1.5, -20.0);
+  public monsterVel = new THREE.Vector3();
+  public monsterYaw = 0;
+  public monsterAlerted = false;
+  public monsterAlertTimer = 0;
+  public monsterVisible = false;
+  private monsterPatrolIndex = 0;
+  private monsterHopPhase = 0;
+  private monsterHopTimer = 0;
+  private monsterGrounded = false;
+  private monsterAttackCooldown = 0;
+  private monsterRoarCooldown = 0;
+  private monsterWisps: THREE.Mesh[] = [];
+  private monsterTwitchTime = 0;
+
   constructor(scene: THREE.Scene, furTexture?: THREE.Texture) {
+    // Normal AI Stars: strictly NO shirt and NO badge!
     for (let i = 0; i < BOT_CONFIGS.length; i++) {
       const cfg = BOT_CONFIGS[i];
       const rig = createGorillaRig(cfg.color, {
@@ -76,7 +278,7 @@ export class BotManager {
         wanderAngle: Math.random() * Math.PI * 2,
         tagCooldown: 0,
         grounded: false,
-        perchIndex: i % 8,
+        perchIndex: i % 10,
         perchTimer: 2.5 + i * 0.8,
         stuckTimer: 0,
         lastProgressPos: cfg.spawn.clone(),
@@ -84,6 +286,144 @@ export class BotManager {
         vaultCooldown: 0,
       });
     }
+
+    // Build Towering Terrifying Shadow Stalker Horror Entity (no shirts/badges)
+    this.monsterRig = createGorillaRig(0x050508, {
+      withPointLight: true,
+      furTexture,
+    });
+    this.monsterRig.root.scale.set(1.36, 1.5, 1.36);
+    this.monsterRig.torsoMesh.scale.set(0.95, 1.12, 0.72); // Gaunt hunched silhouette
+    this.monsterRig.furMat.color.setHex(0x060609);
+    this.monsterRig.skinMat.color.setHex(0x030305);
+    this.monsterRig.handMat.color.setHex(0x2a0508);
+    this.monsterRig.handMat.emissive.setHex(0x991b1b);
+    this.monsterRig.handMat.emissiveIntensity = 0.95;
+
+    // Blazing crimson demonic eyes
+    this.monsterRig.leftEyeMat.color.setHex(0xff1e1e);
+    this.monsterRig.leftEyeMat.emissive.setHex(0xff0000);
+    this.monsterRig.leftEyeMat.emissiveIntensity = 3.2;
+    this.monsterRig.rightEyeMat.color.setHex(0xff1e1e);
+    this.monsterRig.rightEyeMat.emissive.setHex(0xff0000);
+    this.monsterRig.rightEyeMat.emissiveIntensity = 3.2;
+
+    if (this.monsterRig.lavaLight) {
+      this.monsterRig.lavaLight.color.setHex(0xdc2626);
+      this.monsterRig.lavaLight.intensity = 2.8;
+      this.monsterRig.lavaLight.distance = 16;
+    }
+
+    const boneMat = new THREE.MeshStandardMaterial({
+      color: 0xd6d3d1,
+      emissive: 0x3f0a0a,
+      emissiveIntensity: 0.35,
+      roughness: 0.65,
+      flatShading: true,
+    });
+    const crimsonCoreMat = new THREE.MeshStandardMaterial({
+      color: 0x7f1d1d,
+      emissive: 0xef4444,
+      emissiveIntensity: 1.5,
+      roughness: 0.4,
+    });
+    const hornMat = new THREE.MeshStandardMaterial({
+      color: 0x050507,
+      emissive: 0x450a0a,
+      emissiveIntensity: 0.65,
+      flatShading: true,
+    });
+
+    // Exposed glowing crimson chest heart + pale skeletal ribcage bars
+    const coreHeart = new THREE.Mesh(new THREE.OctahedronGeometry(0.14, 0), crimsonCoreMat);
+    coreHeart.position.set(0, 0.14, -0.17);
+    this.monsterRig.bodyPivot.add(coreHeart);
+
+    const ribGeo = new THREE.BoxGeometry(0.42, 0.036, 0.24);
+    for (let r = 0; r < 4; r++) {
+      const rib = new THREE.Mesh(ribGeo, boneMat);
+      rib.position.set(0, 0.25 - r * 0.105, -0.09);
+      rib.scale.set(1 - r * 0.11, 1, 1);
+      this.monsterRig.bodyPivot.add(rib);
+    }
+
+    // Gaunt skull mask, sunken dark jaw, & razor fangs
+    const skullMask = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.21, 0.11), boneMat);
+    skullMask.position.set(0, 0.01, -0.175);
+    this.monsterRig.headGroup.add(skullMask);
+
+    const gapingMouth = new THREE.Mesh(
+      new THREE.BoxGeometry(0.17, 0.12, 0.07),
+      new THREE.MeshBasicMaterial({ color: 0x020202 }),
+    );
+    gapingMouth.position.set(0, -0.085, -0.205);
+    this.monsterRig.headGroup.add(gapingMouth);
+
+    const fangGeo = new THREE.ConeGeometry(0.018, 0.065, 4);
+    for (let t = -2; t <= 2; t++) {
+      const topFang = new THREE.Mesh(fangGeo, boneMat);
+      topFang.position.set(t * 0.032, -0.042, -0.232);
+      topFang.rotation.x = Math.PI;
+      this.monsterRig.headGroup.add(topFang);
+
+      if (Math.abs(t) !== 1) {
+        const botFang = new THREE.Mesh(fangGeo, boneMat);
+        botFang.position.set(t * 0.032, -0.125, -0.23);
+        this.monsterRig.headGroup.add(botFang);
+      }
+    }
+
+    // Crooked jagged shadow horns on head
+    const hornGeo = new THREE.ConeGeometry(0.055, 0.34, 5);
+    for (const side of [-1, 1] as const) {
+      const horn = new THREE.Mesh(hornGeo, hornMat);
+      horn.position.set(side * 0.15, 0.24, -0.02);
+      horn.rotation.z = -side * 0.42;
+      horn.rotation.x = -0.28;
+      this.monsterRig.headGroup.add(horn);
+    }
+
+    // Jagged dorsal obsidian spines down the back
+    const spineGeo = new THREE.ConeGeometry(0.075, 0.38, 4);
+    for (let s = 0; s < 4; s++) {
+      const sp = new THREE.Mesh(spineGeo, hornMat);
+      sp.position.set(0, 0.32 - s * 0.145, 0.22);
+      sp.rotation.x = 1.25;
+      this.monsterRig.bodyPivot.add(sp);
+    }
+
+    // Long blood-tipped claws on both hands
+    const clawGeo = new THREE.ConeGeometry(0.016, 0.19, 4);
+    const clawMat = new THREE.MeshStandardMaterial({
+      color: 0x1c1917,
+      emissive: 0x991b1b,
+      emissiveIntensity: 0.8,
+      roughness: 0.35,
+    });
+    for (const elbow of [this.monsterRig.leftElbowPivot, this.monsterRig.rightElbowPivot]) {
+      for (let c = -1; c <= 1; c++) {
+        const claw = new THREE.Mesh(clawGeo, clawMat);
+        claw.position.set(c * 0.046, -0.61, -0.075);
+        claw.rotation.x = 2.65;
+        elbow.add(claw);
+      }
+    }
+
+    // Orbiting dark shadow wisps around entity
+    const wispGeo = new THREE.OctahedronGeometry(0.11, 0);
+    const wispMat = new THREE.MeshBasicMaterial({
+      color: 0x180408,
+      transparent: true,
+      opacity: 0.72,
+    });
+    for (let w = 0; w < 5; w++) {
+      const wisp = new THREE.Mesh(wispGeo, wispMat);
+      this.monsterRig.root.add(wisp);
+      this.monsterWisps.push(wisp);
+    }
+
+    this.monsterRig.root.visible = false;
+    scene.add(this.monsterRig.root);
   }
 
   public setVisible(visible: boolean) {
@@ -98,6 +438,266 @@ export class BotManager {
     return this.visible;
   }
 
+  public setMonsterVisible(visible: boolean) {
+    this.monsterVisible = visible;
+    this.monsterRig.root.visible = visible;
+  }
+
+  public resetMonster() {
+    this.monsterPos.set(0, 1.5, -20.0);
+    this.monsterVel.set(0, 0, 0);
+    this.monsterYaw = 0;
+    this.monsterAlerted = false;
+    this.monsterAlertTimer = 0;
+    this.monsterPatrolIndex = 0;
+    this.monsterAttackCooldown = 1.2;
+    this.monsterRoarCooldown = 0;
+    this.monsterRig.root.position.copy(this.monsterPos);
+  }
+
+  private animateMonsterHorrorEffects(dt: number, alerted: boolean) {
+    this.monsterTwitchTime += dt;
+    // Unsettling head tilt & twitching when hunting
+    const twitch =
+      Math.sin(this.monsterTwitchTime * (alerted ? 19.0 : 3.2)) * (alerted ? 0.24 : 0.08) +
+      (Math.sin(this.monsterTwitchTime * 37.0) > 0.92 ? (alerted ? 0.32 : 0.12) : 0);
+    this.monsterRig.headGroup.rotation.z = twitch;
+    this.monsterRig.headGroup.rotation.x = alerted ? -0.18 : 0.05;
+
+    for (let w = 0; w < this.monsterWisps.length; w++) {
+      const a = this.monsterTwitchTime * (alerted ? 4.4 : 1.8) + w * 1.25;
+      const rad = 0.58 + Math.sin(this.monsterTwitchTime * 3.1 + w) * 0.14;
+      this.monsterWisps[w].position.set(
+        Math.cos(a) * rad,
+        0.1 + ((w * 0.25 + this.monsterTwitchTime * 0.5) % 0.9) - 0.3,
+        Math.sin(a) * rad,
+      );
+      this.monsterWisps[w].rotation.y = a * 2;
+    }
+  }
+
+  public syncServerBots(serverBots: BotSnapshot[], dt: number) {
+    const clampedDt = Math.min(dt, 0.05);
+    const alpha = 1 - Math.exp(-15 * clampedDt);
+    const byId = new Map<string, BotSnapshot>();
+    for (let i = 0; i < serverBots.length; i++) {
+      byId.set(serverBots[i].id, serverBots[i]);
+    }
+
+    for (let i = 0; i < this.bots.length; i++) {
+      const bot = this.bots[i];
+      const snap = byId.get(bot.id);
+      if (!snap) {
+        bot.rig.root.visible = false;
+        continue;
+      }
+      bot.rig.root.visible = true;
+      if (bot.isLava !== snap.isLava) {
+        this.setLava(bot, snap.isLava);
+      }
+
+      bot.pos.x += (snap.pos.x - bot.pos.x) * alpha;
+      bot.pos.y += (snap.pos.y - bot.pos.y) * alpha;
+      bot.pos.z += (snap.pos.z - bot.pos.z) * alpha;
+
+      let diff = snap.yaw - bot.yaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      bot.yaw += diff * alpha;
+
+      bot.rig.root.position.copy(bot.pos);
+      bot.rig.root.rotation.set(0, bot.yaw, 0);
+
+      bot.hopPhase += clampedDt * (bot.isLava ? 13.8 : 10.6);
+      const swingL = Math.sin(bot.hopPhase);
+      const swingR = Math.sin(bot.hopPhase + Math.PI);
+      _fwd.set(-Math.sin(bot.yaw), 0, -Math.cos(bot.yaw));
+      _right.set(Math.cos(bot.yaw), 0, -Math.sin(bot.yaw));
+
+      _scratchOff.set(0, -0.32 + Math.max(0, swingL) * 0.28, 0);
+      _leftTarget
+        .copy(bot.pos)
+        .addScaledVector(_right, -0.36)
+        .addScaledVector(_fwd, 0.44 + swingL * 0.36)
+        .add(_scratchOff);
+
+      _scratchOff.set(0, -0.32 + Math.max(0, swingR) * 0.28, 0);
+      _rightTarget
+        .copy(bot.pos)
+        .addScaledVector(_right, 0.36)
+        .addScaledVector(_fwd, 0.44 + swingR * 0.36)
+        .add(_scratchOff);
+
+      poseGorillaArmToWorldTarget(bot.rig, 'left', _leftTarget);
+      poseGorillaArmToWorldTarget(bot.rig, 'right', _rightTarget);
+    }
+  }
+
+  public syncRemoteMonster(pos: { x: number; y: number; z: number }, yaw: number, alerted: boolean, dt: number) {
+    if (!this.monsterVisible) return;
+    const alpha = 1 - Math.exp(-12 * Math.min(dt, 0.05));
+    this.monsterPos.lerp(new THREE.Vector3(pos.x, pos.y, pos.z), alpha);
+    let diff = yaw - this.monsterYaw;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    this.monsterYaw += diff * alpha;
+    this.monsterAlerted = alerted;
+
+    this.monsterRig.root.position.copy(this.monsterPos);
+    this.monsterRig.root.rotation.set(0, this.monsterYaw, 0);
+    if (this.monsterRig.lavaLight) {
+      this.monsterRig.lavaLight.intensity = alerted ? 4.8 : 2.1;
+    }
+
+    this.animateMonsterHorrorEffects(dt, alerted);
+
+    this.monsterHopPhase += dt * (alerted ? 15.0 : 6.4);
+    _fwd.set(-Math.sin(this.monsterYaw), 0, -Math.cos(this.monsterYaw));
+    _right.set(Math.cos(this.monsterYaw), 0, -Math.sin(this.monsterYaw));
+    const swingL = Math.sin(this.monsterHopPhase);
+    const swingR = Math.sin(this.monsterHopPhase + Math.PI);
+    _leftTarget
+      .copy(this.monsterPos)
+      .addScaledVector(_right, -0.52)
+      .addScaledVector(_fwd, 0.65 + swingL * 0.52)
+      .add(new THREE.Vector3(0, -0.38 + Math.max(0, swingL) * 0.38, 0));
+    _rightTarget
+      .copy(this.monsterPos)
+      .addScaledVector(_right, 0.52)
+      .addScaledVector(_fwd, 0.65 + swingR * 0.52)
+      .add(new THREE.Vector3(0, -0.38 + Math.max(0, swingR) * 0.38, 0));
+    poseGorillaArmToWorldTarget(this.monsterRig, 'left', _leftTarget);
+    poseGorillaArmToWorldTarget(this.monsterRig, 'right', _rightTarget);
+  }
+
+  public updateSoloMonster(
+    dt: number,
+    world: CanopyWorld,
+    playerPos: THREE.Vector3,
+    playerLoudness: number,
+    playerCaught: boolean,
+    playerFlashlightOn = false,
+    playerSpeed = 0,
+  ): { caughtPlayerNow: boolean } {
+    let caughtPlayerNow = false;
+    if (!this.monsterVisible) return { caughtPlayerNow };
+    const clampedDt = Math.min(dt, 0.045);
+
+    this.monsterAttackCooldown = Math.max(0, this.monsterAttackCooldown - clampedDt);
+    this.monsterRoarCooldown = Math.max(0, this.monsterRoarCooldown - clampedDt);
+    this.monsterHopTimer -= clampedDt;
+
+    // Safe Airlock at Z > 76 in the 176m Shadow Hunt facility
+    const inSafeHub = Math.abs(playerPos.x) < 7.0 && playerPos.z > 76.0;
+    const distToPlayer = this.monsterPos.distanceTo(playerPos);
+    const hidingInDarkRoom =
+      world.isInHidingRoom(playerPos) && !playerFlashlightOn && playerLoudness < 0.34;
+
+    // Hearing, Flashlight Beam Spot & Proximity Detection
+    const heardNoise =
+      !playerCaught &&
+      !inSafeHub &&
+      (playerLoudness >= 0.42 ||
+        (!hidingInDarkRoom && (distToPlayer < 8.5 || (playerFlashlightOn && distToPlayer < 17.5))));
+
+    if (heardNoise) {
+      if (!this.monsterAlerted && this.monsterRoarCooldown <= 0) {
+        soundEngine.playMonsterRoar();
+        this.monsterRoarCooldown = 3.2;
+      }
+      this.monsterAlerted = true;
+      this.monsterAlertTimer = 5.4;
+    } else if (this.monsterAlertTimer > 0) {
+      this.monsterAlertTimer = Math.max(0, this.monsterAlertTimer - clampedDt);
+      if (this.monsterAlertTimer <= 0) {
+        this.monsterAlerted = false;
+      }
+    }
+
+    let navGoal: THREE.Vector3;
+    if (this.monsterAlerted && !playerCaught && !inSafeHub) {
+      navGoal = nextHallwayStep(this.monsterPos, playerPos);
+    } else {
+      const p = HALLWAY_NODES[this.monsterPatrolIndex % HALLWAY_NODES.length];
+      if (this.monsterPos.distanceTo(p) < 3.0) {
+        this.monsterPatrolIndex = (this.monsterPatrolIndex + 1) % HALLWAY_NODES.length;
+      }
+      navGoal = HALLWAY_NODES[this.monsterPatrolIndex % HALLWAY_NODES.length];
+    }
+
+    _toTarget.copy(navGoal).sub(this.monsterPos);
+    _toTarget.y = 0;
+
+    if (_toTarget.lengthSq() > 0.04) {
+      const desiredYaw = Math.atan2(-_toTarget.x, -_toTarget.z);
+      let diff = desiredYaw - this.monsterYaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      this.monsterYaw += diff * Math.min(1, clampedDt * 9.5);
+    }
+
+    _fwd.set(-Math.sin(this.monsterYaw), 0, -Math.cos(this.monsterYaw));
+    _right.set(Math.cos(this.monsterYaw), 0, -Math.sin(this.monsterYaw));
+
+    this.monsterVel.y -= 15.2 * clampedDt;
+    const gh = world.groundHeightAt(this.monsterPos.x, this.monsterPos.z);
+    const canPush = this.monsterGrounded || this.monsterPos.y - 0.55 <= gh + 0.25;
+
+    // Shadow Stalker hunts at 1.25x player speed (+0.25x faster than you!)
+    const refPlayerSpd = Math.max(7.6, Math.min(11.5, playerSpeed));
+    const chaseSpeed = this.monsterAlerted ? refPlayerSpd * 1.25 : 4.4;
+
+    if (canPush && this.monsterHopTimer <= 0) {
+      this.monsterVel.x = _fwd.x * chaseSpeed;
+      this.monsterVel.z = _fwd.z * chaseSpeed;
+      this.monsterVel.y = this.monsterAlerted ? 3.8 : 2.9;
+      this.monsterHopTimer = this.monsterAlerted ? 0.24 : 0.42;
+    } else if (!canPush) {
+      this.monsterVel.x = THREE.MathUtils.lerp(this.monsterVel.x, _fwd.x * chaseSpeed, clampedDt * 5.0);
+      this.monsterVel.z = THREE.MathUtils.lerp(this.monsterVel.z, _fwd.z * chaseSpeed, clampedDt * 5.0);
+    }
+
+    this.monsterPos.addScaledVector(this.monsterVel, clampedDt);
+    this.monsterGrounded = false;
+    const mHit = world.resolveSphere(this.monsterPos, 0.52, _botNormal, _botContact);
+    if (mHit.hit) {
+      if (_botNormal.y > 0.45) this.monsterGrounded = true;
+      const vn = this.monsterVel.dot(_botNormal);
+      if (vn < 0) this.monsterVel.addScaledVector(_botNormal, -vn);
+    }
+
+    if (!playerCaught && !inSafeHub && this.monsterAttackCooldown <= 0 && this.monsterPos.distanceTo(playerPos) < 1.75) {
+      caughtPlayerNow = true;
+      this.monsterAttackCooldown = 1.5;
+    }
+
+    this.monsterRig.root.position.copy(this.monsterPos);
+    this.monsterRig.root.rotation.set(0, this.monsterYaw, 0);
+    if (this.monsterRig.lavaLight) {
+      this.monsterRig.lavaLight.intensity = this.monsterAlerted ? 4.8 : 2.1;
+    }
+
+    this.animateMonsterHorrorEffects(clampedDt, this.monsterAlerted);
+
+    this.monsterHopPhase += clampedDt * (this.monsterAlerted ? 15.0 : 6.4);
+    const swingL = Math.sin(this.monsterHopPhase);
+    const swingR = Math.sin(this.monsterHopPhase + Math.PI);
+    _leftTarget
+      .copy(this.monsterPos)
+      .addScaledVector(_right, -0.52)
+      .addScaledVector(_fwd, 0.65 + swingL * 0.52)
+      .add(new THREE.Vector3(0, -0.38 + Math.max(0, swingL) * 0.38, 0));
+    _rightTarget
+      .copy(this.monsterPos)
+      .addScaledVector(_right, 0.52)
+      .addScaledVector(_fwd, 0.65 + swingR * 0.52)
+      .add(new THREE.Vector3(0, -0.38 + Math.max(0, swingR) * 0.38, 0));
+    poseGorillaArmToWorldTarget(this.monsterRig, 'left', _leftTarget);
+    poseGorillaArmToWorldTarget(this.monsterRig, 'right', _rightTarget);
+
+    return { caughtPlayerNow };
+  }
+
   public resetAll(lavaBotIndex: number | null) {
     this.bots.forEach((bot, i) => {
       const spawn = BOT_CONFIGS[i].spawn;
@@ -107,7 +707,7 @@ export class BotManager {
       bot.grounded = false;
       bot.stuckTimer = 0;
       bot.vaultCooldown = 0;
-      bot.perchIndex = i % 8;
+      bot.perchIndex = i % 10;
       bot.perchTimer = 2.0 + i * 0.9;
       bot.lastProgressPos.copy(spawn);
       this.setLava(bot, lavaBotIndex === i);
@@ -124,11 +724,15 @@ export class BotManager {
     world: CanopyWorld,
     playerPos: THREE.Vector3,
     playerIsLava: boolean,
-    infectionActive: boolean,
+    tagActive: boolean,
+    playerSpeed = 0,
   ) {
     if (!this.visible) return;
     const clampedDt = Math.min(dt, 0.045);
     const perches = world.aiPerches;
+    // AI Stars move 0.25x faster than player speed (1.25x)!
+    const refPlayerSpeed = Math.max(6.8, Math.min(11.5, playerSpeed));
+    const tagAiSpeed = refPlayerSpeed * 1.25;
 
     for (let i = 0; i < this.bots.length; i++) {
       const bot = this.bots[i];
@@ -136,11 +740,10 @@ export class BotManager {
       bot.vaultCooldown = Math.max(0, bot.vaultCooldown - clampedDt);
       bot.perchTimer -= clampedDt;
 
-      // 1. Decide primary goal (hunt / flee / parkour perch)
       let targetPos: THREE.Vector3 | null = null;
       let flee = false;
 
-      if (infectionActive) {
+      if (tagActive) {
         if (bot.isLava) {
           let bestDist = Infinity;
           if (!playerIsLava) {
@@ -180,21 +783,19 @@ export class BotManager {
         }
       }
 
-      // 2. Smart elevation & perch routing so Stars climb Pagoda, ramps, trees & bridges easily
+      // Upgraded Graph Wayfinder + Whisker Obstacle Steering
       let navGoal: THREE.Vector3 | null = targetPos;
       let desiredClimbHeight = 0;
 
       if (perches.length > 0) {
-        if (!infectionActive) {
-          // Free roam / Course bots actively hop between scenic perches (Pagoda, Sakura tree, bridges!)
+        if (!tagActive) {
           const curPerch = perches[bot.perchIndex % perches.length];
           if (bot.perchTimer <= 0 || bot.pos.distanceToSquared(curPerch) < 4.8) {
             bot.perchIndex = (bot.perchIndex + 1 + (i % 2)) % perches.length;
-            bot.perchTimer = 4.5 + Math.random() * 3.5;
+            bot.perchTimer = 4.2 + Math.random() * 3.0;
           }
-          navGoal = perches[bot.perchIndex % perches.length];
+          navGoal = computeNextWaypointOnGraph(bot.pos, perches[bot.perchIndex % perches.length], perches);
         } else if (flee && targetPos) {
-          // Fleeing runners seek high perches away from the chaser!
           if (bot.perchTimer <= 0 || bot.pos.distanceToSquared(perches[bot.perchIndex % perches.length]) < 5.0) {
             let bestScore = -Infinity;
             let bestIdx = bot.perchIndex;
@@ -202,50 +803,32 @@ export class BotManager {
               const perch = perches[p];
               const distFromThreat = perch.distanceTo(targetPos);
               const distFromBot = perch.distanceTo(bot.pos);
-              // Prefer elevated spots far from threat but reachable
-              const score = distFromThreat * 1.15 + perch.y * 1.35 - distFromBot * 0.45;
+              const score = distFromThreat * 1.2 + perch.y * 1.35 - distFromBot * 0.4;
               if (score > bestScore) {
                 bestScore = score;
                 bestIdx = p;
               }
             }
             bot.perchIndex = bestIdx;
-            bot.perchTimer = 3.2;
+            bot.perchTimer = 3.0;
           }
           const escapePerch = perches[bot.perchIndex % perches.length];
           if (bot.pos.distanceTo(targetPos) < 11.5) {
-            // Mix direct flee vector with high perch pull
             _toTarget.copy(bot.pos).sub(targetPos);
             _toTarget.y = 0;
             if (_toTarget.lengthSq() > 0.01) _toTarget.normalize();
-            _scratchOff.copy(escapePerch).sub(bot.pos);
+            const hopPerch = computeNextWaypointOnGraph(bot.pos, escapePerch, perches);
+            _scratchOff.copy(hopPerch).sub(bot.pos);
             _scratchOff.y = 0;
             if (_scratchOff.lengthSq() > 0.01) _scratchOff.normalize();
-            _toTarget.multiplyScalar(0.58).addScaledVector(_scratchOff, 0.72);
-            desiredClimbHeight = Math.max(0, escapePerch.y - bot.pos.y);
+            _toTarget.multiplyScalar(0.55).addScaledVector(_scratchOff, 0.78);
+            desiredClimbHeight = Math.max(0, hopPerch.y - bot.pos.y);
             navGoal = null;
           } else {
-            navGoal = escapePerch;
+            navGoal = computeNextWaypointOnGraph(bot.pos, escapePerch, perches);
           }
-        } else if (targetPos && targetPos.y > bot.pos.y + 1.25) {
-          // Chaser needs to climb up to reach an elevated target: route via closest climbable perch/ramp step!
-          let bestPerch: THREE.Vector3 | null = null;
-          let bestScore = Infinity;
-          for (let p = 0; p < perches.length; p++) {
-            const perch = perches[p];
-            // Only consider perches within climbable step height above the bot
-            if (perch.y > bot.pos.y + 4.4) continue;
-            const dToTarget = perch.distanceTo(targetPos);
-            const dFromBot = perch.distanceTo(bot.pos);
-            const score = dToTarget + dFromBot * 0.65;
-            if (score < bestScore) {
-              bestScore = score;
-              bestPerch = perch;
-            }
-          }
-          if (bestPerch && bestPerch.distanceToSquared(bot.pos) > 3.2) {
-            navGoal = bestPerch;
-          }
+        } else if (targetPos) {
+          navGoal = computeNextWaypointOnGraph(bot.pos, targetPos, perches);
         }
       }
 
@@ -260,30 +843,48 @@ export class BotManager {
         _toTarget.set(goalX - bot.pos.x, 0, goalZ - bot.pos.z);
       }
 
-      // Softly steer inward if near the outer canyon rim
       if (Math.hypot(bot.pos.x, bot.pos.z) > 54) {
         _toTarget.x -= bot.pos.x * 0.14;
         _toTarget.z -= bot.pos.z * 0.14;
       }
 
       if (_toTarget.lengthSq() > 0.04) {
-        const desiredYaw = Math.atan2(-_toTarget.x, -_toTarget.z);
+        let desiredYaw = Math.atan2(-_toTarget.x, -_toTarget.z);
+
+        // Dual Whisker Feeler Probes (±34 deg) to curve smoothly around tree trunks & walls
+        const checkFeeler = (yawOffset: number) => {
+          const a = desiredYaw + yawOffset;
+          _whiskerPos.set(
+            bot.pos.x - Math.sin(a) * 1.45,
+            bot.pos.y + 0.25,
+            bot.pos.z - Math.cos(a) * 1.45,
+          );
+          const h = world.resolveSphere(_whiskerPos, 0.34, _probeNormal, _probeContact);
+          return h.hit && Math.abs(_probeNormal.y) < 0.65;
+        };
+
+        const leftBlocked = checkFeeler(-0.58);
+        const rightBlocked = checkFeeler(0.58);
+        if (leftBlocked && !rightBlocked) {
+          desiredYaw += 0.62;
+        } else if (rightBlocked && !leftBlocked) {
+          desiredYaw -= 0.62;
+        }
+
         let diff = desiredYaw - bot.yaw;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
-        bot.yaw += diff * Math.min(1, clampedDt * 8.5);
+        bot.yaw += diff * Math.min(1, clampedDt * 9.5);
       }
 
       _fwd.set(-Math.sin(bot.yaw), 0, -Math.cos(bot.yaw));
       _right.set(Math.cos(bot.yaw), 0, -Math.sin(bot.yaw));
 
-      // 3. Look-ahead obstacle sensor: detect ramps, boulders, Pagoda steps, or tree trunks ahead
       _probeAhead.copy(bot.pos).addScaledVector(_fwd, 1.15);
       _probeAhead.y += 0.25;
       const aheadHit = world.resolveSphere(_probeAhead, 0.36, _probeNormal, _probeContact);
       const stepObstacleAhead = aheadHit.hit && Math.abs(_probeNormal.y) < 0.72;
 
-      // 4. Gravity & Surface-aware Gorilla Hop / Parkour Vault
       bot.vel.y -= 15.2 * clampedDt;
       bot.hopTimer -= clampedDt;
 
@@ -291,29 +892,27 @@ export class BotManager {
       const nearTerrain = bot.pos.y - 0.42 <= gh + 0.18;
       const canPushOff = bot.grounded || nearTerrain;
 
-      const speedMult = bot.isLava ? 1.24 : 1.08;
+      const activeSpeed = tagActive ? tagAiSpeed : 5.6;
       if (canPushOff && bot.hopTimer <= 0) {
         const wantsHighVault = stepObstacleAhead || desiredClimbHeight > 0.9;
-        const hopSpeed = (wantsHighVault ? 6.6 : 5.6 + Math.random() * 1.4) * speedMult;
+        const hopSpeed = activeSpeed * (wantsHighVault ? 1.05 : 0.95 + Math.random() * 0.1);
         const jumpVy = wantsHighVault
-          ? Math.min(9.4, 6.8 + desiredClimbHeight * 0.65)
+          ? Math.min(9.6, 6.9 + desiredClimbHeight * 0.68)
           : 4.8 + Math.random() * 1.2;
 
         bot.vel.x = _fwd.x * hopSpeed;
         bot.vel.z = _fwd.z * hopSpeed;
         bot.vel.y = jumpVy;
-        bot.hopTimer = wantsHighVault ? 0.28 : 0.32 + Math.random() * 0.12;
+        bot.hopTimer = wantsHighVault ? 0.24 : 0.28 + Math.random() * 0.1;
       } else if (!canPushOff && _toTarget.lengthSq() > 0.25) {
-        // Gentle air steering so bots land cleanly onto ramps, bridges & Pagoda deck!
-        const airTargetVx = _fwd.x * 5.8 * speedMult;
-        const airTargetVz = _fwd.z * 5.8 * speedMult;
-        bot.vel.x = THREE.MathUtils.lerp(bot.vel.x, airTargetVx, clampedDt * 2.8);
-        bot.vel.z = THREE.MathUtils.lerp(bot.vel.z, airTargetVz, clampedDt * 2.8);
+        const airTargetVx = _fwd.x * activeSpeed;
+        const airTargetVz = _fwd.z * activeSpeed;
+        bot.vel.x = THREE.MathUtils.lerp(bot.vel.x, airTargetVx, clampedDt * 3.4);
+        bot.vel.z = THREE.MathUtils.lerp(bot.vel.z, airTargetVz, clampedDt * 3.4);
       }
 
       bot.pos.addScaledVector(bot.vel, clampedDt);
 
-      // Keep bots inside expanded central clearing (r <= 62m so outer trees stay unreachable)
       const radial = Math.hypot(bot.pos.x, bot.pos.z);
       if (radial > 62.0) {
         const nx = -bot.pos.x / radial;
@@ -323,7 +922,6 @@ export class BotManager {
         bot.yaw = Math.atan2(-nx, -nz);
       }
 
-      // 5. Full World Collision & Surface-Grounding (lets bots walk/hop on ANY deck, ramp, or branch!)
       bot.grounded = false;
       const hit = world.resolveSphere(bot.pos, 0.38, _botNormal, _botContact);
       if (hit.hit) {
@@ -334,17 +932,15 @@ export class BotManager {
         if (vn < 0) {
           bot.vel.addScaledVector(_botNormal, -vn);
         }
-        // Wall / trunk / lip climb vault!
         if (Math.abs(_botNormal.y) < 0.55 && bot.vaultCooldown <= 0) {
           bot.vel.y = Math.max(bot.vel.y, 7.6);
-          bot.vel.x = _fwd.x * 5.4 * speedMult + _botNormal.x * 1.4;
-          bot.vel.z = _fwd.z * 5.4 * speedMult + _botNormal.z * 1.4;
+          bot.vel.x = _fwd.x * activeSpeed * 0.85 + _botNormal.x * 1.4;
+          bot.vel.z = _fwd.z * activeSpeed * 0.85 + _botNormal.z * 1.4;
           bot.vaultCooldown = 0.26;
           bot.hopTimer = 0.22;
         }
       }
 
-      // 6. Progress / Stuck recovery: if blocked in place, leap & steer around obstacle
       bot.progressCheckTimer -= clampedDt;
       if (bot.progressCheckTimer <= 0) {
         bot.progressCheckTimer = 0.4;
@@ -362,7 +958,6 @@ export class BotManager {
             bot.vel.x = _fwd.x * 6.4;
             bot.vel.z = _fwd.z * 6.4;
             bot.stuckTimer = 0;
-            // Switch to another perch if stuck too long
             bot.perchTimer = 0;
           }
         } else {
@@ -370,13 +965,11 @@ export class BotManager {
         }
       }
 
-      // Sync speed cap at 20 m/s
       const spd = bot.vel.length();
       if (spd > 20.0) {
         bot.vel.multiplyScalar(20.0 / spd);
       }
 
-      // 7. Sync Composite Star Rig & Swinging Arms
       bot.rig.root.position.copy(bot.pos);
       bot.rig.root.rotation.set(0, bot.yaw, 0);
 

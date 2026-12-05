@@ -1,5 +1,12 @@
 import * as THREE from 'three';
-import { GameMode, RemotePlayerSnapshot } from './types';
+import {
+  BotSnapshot,
+  GameMode,
+  MonsterSnapshot,
+  RemotePlayerSnapshot,
+  StarBadge,
+  StarShirt,
+} from './types';
 import { VoiceSignalPayload } from './voiceChat';
 
 export interface MultiplayerCallbacks {
@@ -7,16 +14,26 @@ export interface MultiplayerCallbacks {
   onWelcome: (data: {
     playerId: string;
     roomId: string;
+    maxPlayers?: number;
+    totalOnlinePlayers?: number;
     mode: GameMode;
     roundStatus: 'active' | 'lava_win' | 'survivors_win';
     roundTimeLeft: number;
+    roundWinners?: string[];
     players: RemotePlayerSnapshot[];
+    bots?: BotSnapshot[];
+    monster?: MonsterSnapshot;
   }) => void;
   onRoomState: (data: {
     mode: GameMode;
+    maxPlayers?: number;
+    totalOnlinePlayers?: number;
     roundStatus: 'active' | 'lava_win' | 'survivors_win';
     roundTimeLeft: number;
+    roundWinners?: string[];
     players: RemotePlayerSnapshot[];
+    bots?: BotSnapshot[];
+    monster?: MonsterSnapshot;
   }) => void;
   onPlayerJoined: (player: RemotePlayerSnapshot) => void;
   onPlayerLeft: (id: string) => void;
@@ -28,14 +45,18 @@ export interface MultiplayerCallbacks {
   }) => void;
   onRoomMode: (data: {
     mode: GameMode;
+    totalOnlinePlayers?: number;
     roundStatus: 'active' | 'lava_win' | 'survivors_win';
     roundTimeLeft: number;
+    bots?: BotSnapshot[];
+    monster?: MonsterSnapshot;
   }) => void;
   onRoundReset: (data: {
     mode: GameMode;
     roundStatus: 'active' | 'lava_win' | 'survivors_win';
     roundTimeLeft: number;
   }) => void;
+  onAdminVerified: (isAdmin: boolean) => void;
   onVoiceSignal: (fromId: string, signal: VoiceSignalPayload) => void;
   onError: (message: string) => void;
 }
@@ -51,6 +72,9 @@ export class MultiplayerClient {
   public roomId: string;
   public playerName: string;
   public colorHex: number;
+  public adminToken: string | null = null;
+  public shirt: StarShirt = null;
+  public badge: StarBadge = null;
 
   constructor(
     initialRoomId: string,
@@ -95,6 +119,9 @@ export class MultiplayerClient {
           roomId: this.roomId,
           name: this.playerName,
           colorHex: this.colorHex,
+          adminToken: this.adminToken,
+          shirt: this.shirt,
+          badge: this.badge,
         });
       });
 
@@ -111,26 +138,44 @@ export class MultiplayerClient {
           case 'room:welcome': {
             this.playerId = String(msg.playerId);
             this.roomId = String(msg.roomId);
+            const rawMode = msg.mode === 'infection' ? 'tag' : (msg.mode as GameMode);
             this.callbacks.onWelcome({
               playerId: this.playerId,
               roomId: this.roomId,
-              mode: msg.mode as GameMode,
+              maxPlayers: typeof msg.maxPlayers === 'number' ? msg.maxPlayers : 10,
+              totalOnlinePlayers:
+                typeof msg.totalOnlinePlayers === 'number' ? msg.totalOnlinePlayers : undefined,
+              mode: rawMode,
               roundStatus: msg.roundStatus as 'active' | 'lava_win' | 'survivors_win',
-              roundTimeLeft: Number(msg.roundTimeLeft ?? 75),
+              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 0 : 120)),
+              roundWinners: Array.isArray(msg.roundWinners)
+                ? msg.roundWinners.map((w) => String(w))
+                : [],
               players: Array.isArray(msg.players)
                 ? (msg.players as RemotePlayerSnapshot[])
                 : [],
+              bots: Array.isArray(msg.bots) ? (msg.bots as BotSnapshot[]) : undefined,
+              monster: msg.monster as MonsterSnapshot | undefined,
             });
             break;
           }
           case 'room:state': {
+            const rawMode = msg.mode === 'infection' ? 'tag' : (msg.mode as GameMode);
             this.callbacks.onRoomState({
-              mode: msg.mode as GameMode,
+              mode: rawMode,
+              maxPlayers: typeof msg.maxPlayers === 'number' ? msg.maxPlayers : 10,
+              totalOnlinePlayers:
+                typeof msg.totalOnlinePlayers === 'number' ? msg.totalOnlinePlayers : undefined,
               roundStatus: msg.roundStatus as 'active' | 'lava_win' | 'survivors_win',
-              roundTimeLeft: Number(msg.roundTimeLeft ?? 75),
+              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 0 : 120)),
+              roundWinners: Array.isArray(msg.roundWinners)
+                ? msg.roundWinners.map((w) => String(w))
+                : [],
               players: Array.isArray(msg.players)
                 ? (msg.players as RemotePlayerSnapshot[])
                 : [],
+              bots: Array.isArray(msg.bots) ? (msg.bots as BotSnapshot[]) : undefined,
+              monster: msg.monster as MonsterSnapshot | undefined,
             });
             break;
           }
@@ -156,19 +201,29 @@ export class MultiplayerClient {
             break;
           }
           case 'room:mode': {
+            const rawMode = msg.mode === 'infection' ? 'tag' : (msg.mode as GameMode);
             this.callbacks.onRoomMode({
-              mode: msg.mode as GameMode,
+              mode: rawMode,
+              totalOnlinePlayers:
+                typeof msg.totalOnlinePlayers === 'number' ? msg.totalOnlinePlayers : undefined,
               roundStatus: msg.roundStatus as 'active' | 'lava_win' | 'survivors_win',
-              roundTimeLeft: Number(msg.roundTimeLeft ?? 75),
+              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 0 : 120)),
+              bots: Array.isArray(msg.bots) ? (msg.bots as BotSnapshot[]) : undefined,
+              monster: msg.monster as MonsterSnapshot | undefined,
             });
             break;
           }
           case 'room:round_reset': {
+            const rawMode = msg.mode === 'infection' ? 'tag' : (msg.mode as GameMode);
             this.callbacks.onRoundReset({
-              mode: msg.mode as GameMode,
+              mode: rawMode,
               roundStatus: msg.roundStatus as 'active' | 'lava_win' | 'survivors_win',
-              roundTimeLeft: Number(msg.roundTimeLeft ?? 75),
+              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 0 : 120)),
             });
+            break;
+          }
+          case 'admin:verified': {
+            this.callbacks.onAdminVerified(Boolean(msg.isAdmin));
             break;
           }
           case 'voice:signal': {
@@ -228,6 +283,9 @@ export class MultiplayerClient {
       roomId: this.roomId,
       name: this.playerName,
       colorHex: this.colorHex,
+      adminToken: this.adminToken,
+      shirt: this.shirt,
+      badge: this.badge,
     });
   }
 
@@ -242,12 +300,23 @@ export class MultiplayerClient {
     });
   }
 
+  public sendAdminAuth(token: string) {
+    this.adminToken = token;
+    this.send({ type: 'admin:auth', token });
+  }
+
+  public sendCosmetics(shirt: StarShirt, badge: StarBadge) {
+    this.shirt = shirt;
+    this.badge = badge;
+    this.send({ type: 'player:cosmetics', shirt, badge });
+  }
+
   public setRoomMode(mode: GameMode) {
     this.send({ type: 'room:set_mode', mode });
   }
 
-  public sendVoiceState(micEnabled: boolean, speaking: boolean) {
-    this.send({ type: 'voice:state', micEnabled, speaking });
+  public sendVoiceState(micEnabled: boolean, speaking: boolean, loudness: number) {
+    this.send({ type: 'voice:state', micEnabled, speaking, loudness: +loudness.toFixed(3) });
   }
 
   public sendVoiceSignal(targetId: string, signal: VoiceSignalPayload) {
@@ -259,6 +328,8 @@ export class MultiplayerClient {
     yaw: number,
     leftHand: THREE.Vector3,
     rightHand: THREE.Vector3,
+    rightHandDir: THREE.Vector3,
+    flashlightOn: boolean,
   ) {
     this.send({
       type: 'pose',
@@ -270,6 +341,12 @@ export class MultiplayerClient {
         y: +rightHand.y.toFixed(3),
         z: +rightHand.z.toFixed(3),
       },
+      rightHandDir: {
+        x: +rightHandDir.x.toFixed(3),
+        y: +rightHandDir.y.toFixed(3),
+        z: +rightHandDir.z.toFixed(3),
+      },
+      flashlightOn,
     });
   }
 

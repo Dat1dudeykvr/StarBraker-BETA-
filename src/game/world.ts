@@ -3,15 +3,30 @@ import { TextureBundle } from './textures';
 import {
   BoxCollider,
   CylinderCollider,
+  GameMode,
   SphereCollider,
   SurfaceType,
   WorldCollider,
 } from './types';
 
+export interface WorldInteractiveButton {
+  id: 'beta_shirt' | 'admin_badge';
+  worldPos: THREE.Vector3;
+  radius: number;
+  capMesh: THREE.Mesh;
+  baseY: number;
+  pressAnim: number;
+  cooldown: number;
+}
+
 export interface CanopyWorld {
   colliders: WorldCollider[];
   aiPerches: THREE.Vector3[];
   startSpawnPos: THREE.Vector3;
+  getSpawnPos: (mode: GameMode) => THREE.Vector3;
+  getBoundsRadius: () => number;
+  isInHidingRoom: (pos: THREE.Vector3) => boolean;
+  buttons: WorldInteractiveButton[];
   groundHeightAt: (x: number, z: number) => number;
   groundNormalAt: (x: number, z: number, out: THREE.Vector3) => THREE.Vector3;
   resolveSphere: (
@@ -27,13 +42,16 @@ export interface CanopyWorld {
     outPoint: THREE.Vector3,
     outNormal: THREE.Vector3,
   ) => { hit: boolean; distance: number; surface: SurfaceType | null; bounceBoost: number };
-  updateWorldEffects: (time: number) => void;
+  setModeTheme: (mode: GameMode) => void;
+  updateWorldEffects: (time: number, dt: number) => void;
   updateScoreboard: (lines: {
+    mode: GameMode;
     vrUsername: string;
     roomCode: string;
     statusLine: string;
     metaLine: string;
     hintLine: string;
+    playersList?: { name: string; isLava: boolean; isSelf: boolean; isAdmin?: boolean }[];
   }) => void;
   dispose: () => void;
 }
@@ -52,7 +70,7 @@ export function groundHeightAt(x: number, z: number): number {
   const pagodaHill =
     hillDist < 16.0 ? 2.6 * Math.pow(Math.cos((hillDist / 16.0) * (Math.PI * 0.5)), 1.4) : 0;
 
-  // Raised Start Hub hillock at (0, 56.5) supporting the Starting Stump Pavilion
+  // Raised Start Hub hillock at (0, 56.5) supporting the Starting Stump Pavilion + Hidden Tunnel
   const startDist = Math.hypot(x, z - 56.5);
   const startHill =
     startDist < 14.0 ? 4.4 * Math.pow(Math.cos((startDist / 14.0) * (Math.PI * 0.5)), 1.3) : 0;
@@ -62,7 +80,7 @@ export function groundHeightAt(x: number, z: number): number {
     Math.sin(x * 0.05) * Math.cos(z * 0.05) * 0.52 +
     Math.sin(x * 0.12 + 1.1) * Math.sin(z * 0.11) * 0.2;
 
-  // Expanded canyon rim starting at r = 60m -> 90m (2x bigger map!)
+  // Expanded canyon rim starting at r = 60m -> 90m
   let rim = 0;
   if (r > 60.0) {
     const t = Math.min(1, (r - 60.0) / 28);
@@ -98,16 +116,109 @@ const _rayOrigin = new THREE.Vector3();
 const _rayDir = new THREE.Vector3();
 const _probe = new THREE.Vector3();
 
-export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): CanopyWorld {
-  const colliders: WorldCollider[] = [];
+function buildSignTexture(title: string, subtitle: string, bg: string, border: string, fg: string) {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 192;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, 512, 192);
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 8;
+  ctx.strokeRect(8, 8, 496, 176);
+
+  ctx.fillStyle = fg;
+  ctx.font = 'bold 42px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, 256, 72);
+
+  ctx.font = 'bold 26px monospace';
+  ctx.globalAlpha = 0.88;
+  ctx.fillText(subtitle, 256, 132);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function buildMiniBetaShirtPreviewTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#dc2626';
+  ctx.fillRect(0, 0, 256, 256);
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 10;
+  ctx.strokeRect(20, 48, 216, 160);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 48px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('BETA', 128, 102);
+  ctx.font = 'bold 40px sans-serif';
+  ctx.fillText('TESTER', 128, 156);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function buildAdminPedestalPreviewTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#09090b';
+  ctx.fillRect(0, 0, 256, 128);
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(8, 8, 240, 112);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 54px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('AdMiN', 128, 66);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export function buildCanopyWorld(
+  scene: THREE.Scene,
+  textures: TextureBundle,
+  lighting?: {
+    skyDome: THREE.Mesh;
+    hemiLight: THREE.HemisphereLight;
+    sunLight: THREE.DirectionalLight;
+    rimLight: THREE.DirectionalLight;
+  },
+): CanopyWorld {
+  const sakuraGroup = new THREE.Group();
+  const hallwayGroup = new THREE.Group();
+  hallwayGroup.visible = false;
+  scene.add(sakuraGroup);
+  scene.add(hallwayGroup);
+
+  const sakuraColliders: WorldCollider[] = [];
+  const hallwayColliders: WorldCollider[] = [];
+  let activeMode: GameMode = 'tag';
+  let activeColliders: WorldCollider[] = sakuraColliders;
+
   const disposables: { dispose: () => void }[] = [];
+  const buttons: WorldInteractiveButton[] = [];
+  const lanternLights: THREE.PointLight[] = [];
+  const sconceLights: { light: THREE.PointLight; phase: number; base: number }[] = [];
 
   const track = <T extends { dispose: () => void }>(item: T): T => {
     disposables.push(item);
     return item;
   };
 
-  // Shared Stylized Low-Poly Materials
+  // Shared Stylized Materials
   const barkMat = track(
     new THREE.MeshStandardMaterial({
       map: textures.bark,
@@ -191,8 +302,9 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     mat: THREE.Material,
     surface: SurfaceType,
     bounceBoost = 1.0,
-    parent: THREE.Object3D = scene,
+    parent: THREE.Object3D = sakuraGroup,
     castShadow = true,
+    colliderTarget: WorldCollider[] = sakuraColliders,
   ) => {
     const geo = track(new THREE.BoxGeometry(w, h, d));
     const mesh = new THREE.Mesh(geo, mat);
@@ -213,7 +325,7 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
       surface,
       bounceBoost,
     };
-    colliders.push(boxCol);
+    colliderTarget.push(boxCol);
     return mesh;
   };
 
@@ -225,7 +337,8 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     mat: THREE.Material,
     surface: SurfaceType,
     radialSegs = 8,
-    parent: THREE.Object3D = scene,
+    parent: THREE.Object3D = sakuraGroup,
+    colliderTarget: WorldCollider[] = sakuraColliders,
   ) => {
     const dir = end.clone().sub(start);
     const height = dir.length();
@@ -249,11 +362,10 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
       radiusTop,
       surface,
     };
-    colliders.push(col);
+    colliderTarget.push(col);
     return mesh;
   };
 
-  // Faceted / blocky cherry blossom foliage cluster (100% touchable!)
   const addTouchableSakuraCrown = (
     pos: THREE.Vector3,
     scaleX: number,
@@ -267,7 +379,7 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     crown.rotation.set(0.15, pos.x * 0.3, 0.1);
     crown.castShadow = true;
     crown.receiveShadow = true;
-    scene.add(crown);
+    sakuraGroup.add(crown);
 
     const sphereCol: SphereCollider = {
       kind: 'sphere',
@@ -277,7 +389,7 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
       surface: 'leaves',
       bounceBoost: 0.94,
     };
-    colliders.push(sphereCol);
+    sakuraColliders.push(sphereCol);
     return crown;
   };
 
@@ -318,9 +430,9 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
   );
   const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
   terrainMesh.receiveShadow = true;
-  scene.add(terrainMesh);
+  sakuraGroup.add(terrainMesh);
 
-  // 1b. Winding Crystal Blue Pixel Stream + Stepping Stones across the 2x valley
+  // 1b. Winding Crystal Blue Stream + Stepping Stones
   const streamPoints: THREE.Vector3[] = [];
   for (let z = -62; z <= 46; z += 4.0) {
     const sx = -4.2 + Math.sin(z * 0.045) * 6.2;
@@ -340,9 +452,8 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
   const streamMesh = new THREE.Mesh(streamGeo, streamMat);
   streamMesh.position.y = -0.02;
   streamMesh.receiveShadow = true;
-  scene.add(streamMesh);
+  sakuraGroup.add(streamMesh);
 
-  // Slate Stepping-Stone Path leading across the stream
   for (let i = 0; i < 16; i++) {
     const t = i / 15;
     const px = -14.0 + t * 28.0;
@@ -372,7 +483,6 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     9,
   );
 
-  // 6 Flared Buttress Roots (touchable & climbable)
   for (let i = 0; i < 6; i++) {
     const a = (i / 6) * Math.PI * 2 + 0.35;
     const rootStart = new THREE.Vector3(
@@ -388,7 +498,6 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     addCylinderBetween(rootStart, rootEnd, 0.92, 0.56, barkMat, 'bark', 7);
   }
 
-  // 6 Climbable Main Sakura Branches + Blocky Blossom Clusters
   const branchConfigs = [
     { startH: 6.2, angle: 0.25, len: 10.6, rise: 3.1, r0: 0.85, r1: 0.46 },
     { startH: 7.8, angle: 1.38, len: 11.4, rise: 3.4, r0: 0.82, r1: 0.44 },
@@ -421,7 +530,6 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     );
   });
 
-  // High Central Sakura Canopy Dome (touchable!)
   for (let i = 0; i < 5; i++) {
     const a = (i / 5) * Math.PI * 2;
     addTouchableSakuraCrown(
@@ -437,11 +545,42 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     );
   }
 
-  // 3. Japanese Pagoda Shrine Gazebo on Raised Hilltop (26.0, 5.4, -25.0)
+  // 3. Authentic Multi-Tier Japanese Pagoda + Golden Finial on Hilltop (26.0, 5.4, -25.0)
   const pagX = 26.0;
   const pagZ = -25.0;
   const pagDeckY = 5.4;
-  addBox(9.2, 0.5, 9.2, new THREE.Vector3(pagX, pagDeckY, pagZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
+  const shojiMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xfef3c7,
+      emissive: 0xffc870,
+      emissiveIntensity: 0.42,
+      roughness: 0.65,
+      flatShading: true,
+    }),
+  );
+  const goldMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xb45309,
+      emissiveIntensity: 0.25,
+      roughness: 0.28,
+      metalness: 0.85,
+      flatShading: true,
+    }),
+  );
+  const bambooMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x3e7d47,
+      roughness: 0.68,
+      metalness: 0.04,
+      flatShading: true,
+    }),
+  );
+
+  // Stone Foundation Plinth + Wooden Veranda
+  addBox(10.8, 0.7, 10.8, new THREE.Vector3(pagX, pagDeckY - 0.5, pagZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  addBox(9.4, 0.5, 9.4, new THREE.Vector3(pagX, pagDeckY, pagZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
+
   const pillarOffsets = [
     [-3.8, -3.8],
     [3.8, -3.8],
@@ -450,10 +589,10 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
   ];
   pillarOffsets.forEach(([ox, oz]) => {
     addBox(
-      0.5,
-      4.4,
-      0.5,
-      new THREE.Vector3(pagX + ox, pagDeckY + 2.3, pagZ + oz),
+      0.52,
+      4.5,
+      0.52,
+      new THREE.Vector3(pagX + ox, pagDeckY + 2.35, pagZ + oz),
       new THREE.Euler(0, 0, 0),
       crimsonWoodMat,
       'wood',
@@ -463,22 +602,41 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
   addBox(0.25, 0.25, 7.2, new THREE.Vector3(pagX + 4.0, pagDeckY + 1.2, pagZ), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
   addBox(0.25, 0.25, 7.2, new THREE.Vector3(pagX - 4.0, pagDeckY + 1.2, pagZ), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
 
-  const lowerRoofGeo = track(new THREE.ConeGeometry(7.2, 2.3, 4));
-  const lowerRoof = new THREE.Mesh(lowerRoofGeo, roofSlateMat);
-  lowerRoof.position.set(pagX, pagDeckY + 5.4, pagZ);
-  lowerRoof.rotation.y = Math.PI / 4;
-  lowerRoof.castShadow = true;
-  lowerRoof.receiveShadow = true;
-  scene.add(lowerRoof);
-  addBox(9.4, 0.85, 9.4, new THREE.Vector3(pagX, pagDeckY + 4.8, pagZ), new THREE.Euler(0, 0, 0), roofSlateMat, 'stone');
+  // Tier 1 Shoji Core + Curved Eaves
+  addBox(4.8, 3.8, 4.8, new THREE.Vector3(pagX, pagDeckY + 2.1, pagZ), new THREE.Euler(0, 0, 0), shojiMat, 'wood');
+  addBox(10.0, 0.75, 10.0, new THREE.Vector3(pagX, pagDeckY + 4.8, pagZ), new THREE.Euler(0, 0, 0), roofSlateMat, 'stone');
+  const tier1Roof = new THREE.Mesh(track(new THREE.ConeGeometry(7.6, 2.2, 4)), roofSlateMat);
+  tier1Roof.position.set(pagX, pagDeckY + 5.6, pagZ);
+  tier1Roof.rotation.y = Math.PI / 4;
+  tier1Roof.castShadow = true;
+  tier1Roof.receiveShadow = true;
+  sakuraGroup.add(tier1Roof);
 
-  const upperRoof = new THREE.Mesh(track(new THREE.ConeGeometry(4.6, 2.2, 4)), roofSlateMat);
-  upperRoof.position.set(pagX, pagDeckY + 7.2, pagZ);
-  upperRoof.rotation.y = Math.PI / 4;
-  upperRoof.castShadow = true;
-  scene.add(upperRoof);
+  // Tier 2 Shoji Core + Roof
+  addBox(3.6, 2.6, 3.6, new THREE.Vector3(pagX, pagDeckY + 6.9, pagZ), new THREE.Euler(0, 0, 0), shojiMat, 'wood');
+  addBox(7.4, 0.65, 7.4, new THREE.Vector3(pagX, pagDeckY + 8.3, pagZ), new THREE.Euler(0, 0, 0), roofSlateMat, 'stone');
+  const tier2Roof = new THREE.Mesh(track(new THREE.ConeGeometry(5.8, 1.9, 4)), roofSlateMat);
+  tier2Roof.position.set(pagX, pagDeckY + 9.1, pagZ);
+  tier2Roof.rotation.y = Math.PI / 4;
+  tier2Roof.castShadow = true;
+  sakuraGroup.add(tier2Roof);
 
-  // Wide Timber Ramp leading up into Pagoda Gazebo
+  // Tier 3 Top Shrine + Roof + Golden Sorin Spire
+  addBox(2.4, 2.0, 2.4, new THREE.Vector3(pagX, pagDeckY + 10.2, pagZ), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
+  const tier3Roof = new THREE.Mesh(track(new THREE.ConeGeometry(4.2, 1.8, 4)), roofSlateMat);
+  tier3Roof.position.set(pagX, pagDeckY + 11.7, pagZ);
+  tier3Roof.rotation.y = Math.PI / 4;
+  tier3Roof.castShadow = true;
+  sakuraGroup.add(tier3Roof);
+
+  const spireMesh = new THREE.Mesh(track(new THREE.CylinderGeometry(0.08, 0.22, 2.6, 8)), goldMat);
+  spireMesh.position.set(pagX, pagDeckY + 13.4, pagZ);
+  sakuraGroup.add(spireMesh);
+  const spireOrb = new THREE.Mesh(track(new THREE.OctahedronGeometry(0.32, 0)), goldMat);
+  spireOrb.position.set(pagX, pagDeckY + 14.7, pagZ);
+  sakuraGroup.add(spireOrb);
+
+  // Climbable Ramp up to Pagoda
   addBox(
     3.8,
     0.45,
@@ -490,14 +648,165 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     1.1,
   );
 
-  // 4. Starting Stump Login Hub at South Overlook (0, 9.0, 56.5)
-  // Players spawn inside this cozy sakura-wood pavilion overlooking the whole valley!
+  // 3b. Grand Vermilion Torii Gates + Traditional Shinto Tea House + Red Drum Bridge + Bamboo + Mt. Fuji
+  const buildToriiGate = (tx: number, tz: number, yaw: number, scale = 1.0) => {
+    const gy = groundHeightAt(tx, tz);
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    const placeLocal = (lx: number, ly: number, lz: number) =>
+      new THREE.Vector3(tx + lx * cosY + lz * sinY, gy + ly, tz - lx * sinY + lz * cosY);
+
+    const span = 3.2 * scale;
+    const h = 6.2 * scale;
+    // Stone pillar bases (Kamebara)
+    addBox(1.1 * scale, 0.9 * scale, 1.1 * scale, placeLocal(-span, 0.4 * scale, 0), new THREE.Euler(0, yaw, 0), stoneMat, 'stone');
+    addBox(1.1 * scale, 0.9 * scale, 1.1 * scale, placeLocal(span, 0.4 * scale, 0), new THREE.Euler(0, yaw, 0), stoneMat, 'stone');
+    // Vermilion Hashira pillars
+    addCylinderBetween(
+      placeLocal(-span, 0.6 * scale, 0),
+      placeLocal(-span * 0.92, h, 0),
+      0.42 * scale,
+      0.34 * scale,
+      crimsonWoodMat,
+      'wood',
+      8,
+    );
+    addCylinderBetween(
+      placeLocal(span, 0.6 * scale, 0),
+      placeLocal(span * 0.92, h, 0),
+      0.42 * scale,
+      0.34 * scale,
+      crimsonWoodMat,
+      'wood',
+      8,
+    );
+    // Nuki lower tie beam & Kasagi top lintel + black slate Kasagi cap
+    addBox(span * 2.55, 0.45 * scale, 0.46 * scale, placeLocal(0, h * 0.76, 0), new THREE.Euler(0, yaw, 0), crimsonWoodMat, 'wood');
+    addBox(span * 2.9, 0.56 * scale, 0.7 * scale, placeLocal(0, h, 0), new THREE.Euler(0, yaw, 0), crimsonWoodMat, 'wood', 1.08);
+    addBox(span * 3.05, 0.36 * scale, 0.9 * scale, placeLocal(0, h + 0.4 * scale, 0), new THREE.Euler(0, yaw, 0), roofSlateMat, 'stone', 1.1);
+    // Upturned Kasagi wing tips
+    addBox(1.2 * scale, 0.44 * scale, 0.85 * scale, placeLocal(-span * 1.48, h + 0.48 * scale, 0), new THREE.Euler(0, yaw, -0.22), roofSlateMat, 'stone');
+    addBox(1.2 * scale, 0.44 * scale, 0.85 * scale, placeLocal(span * 1.48, h + 0.48 * scale, 0), new THREE.Euler(0, yaw, 0.22), roofSlateMat, 'stone');
+    // Center tablet (Gakuzuka)
+    addBox(0.9 * scale, 1.1 * scale, 0.36 * scale, placeLocal(0, h * 0.88, 0), new THREE.Euler(0, yaw, 0), bwFrameMatHelper(), 'wood');
+  };
+
+  function bwFrameMatHelper() {
+    return roofSlateMat;
+  }
+
+  // Entrance Torii at foot of Start Hub ramp & Shrine Torii leading toward Pagoda
+  buildToriiGate(0, 38.5, 0, 1.08);
+  buildToriiGate(14.0, -7.5, -0.52, 0.92);
+
+  // Shinto Tea House / Shrine Pavilion on the West Meadow (-22, y, -2)
+  const teaX = -22.0;
+  const teaZ = -2.0;
+  const teaY = groundHeightAt(teaX, teaZ) + 0.65;
+  addBox(8.4, 0.5, 7.6, new THREE.Vector3(teaX, teaY, teaZ), new THREE.Euler(0, 0.18, 0), woodMat, 'wood');
+  addBox(6.2, 3.4, 5.4, new THREE.Vector3(teaX, teaY + 1.9, teaZ), new THREE.Euler(0, 0.18, 0), shojiMat, 'wood');
+  [[-3.6, -3.2], [3.6, -3.2], [-3.6, 3.2], [3.6, 3.2]].forEach(([ox, oz]) => {
+    addBox(0.36, 3.6, 0.36, new THREE.Vector3(teaX + ox, teaY + 2.0, teaZ + oz), new THREE.Euler(0, 0.18, 0), crimsonWoodMat, 'wood');
+  });
+  const teaRoof = new THREE.Mesh(track(new THREE.ConeGeometry(6.8, 2.3, 4)), roofSlateMat);
+  teaRoof.position.set(teaX, teaY + 4.8, teaZ);
+  teaRoof.rotation.y = Math.PI / 4 + 0.18;
+  teaRoof.castShadow = true;
+  sakuraGroup.add(teaRoof);
+  addBox(9.2, 0.45, 8.4, new THREE.Vector3(teaX, teaY + 3.9, teaZ), new THREE.Euler(0, 0.18, 0), roofSlateMat, 'stone');
+
+  // Arched Red Japanese Drum Bridge (Taiko-bashi) spanning the stream around (-4.2, y, 10.0)
+  const brX = -3.8;
+  const brZ = 10.5;
+  const bridgeSegs = [
+    { ox: -4.2, oy: 0.45, tilt: 0.28 },
+    { ox: -1.6, oy: 1.08, tilt: 0.12 },
+    { ox: 1.1, oy: 1.12, tilt: -0.1 },
+    { ox: 3.7, oy: 0.5, tilt: -0.28 },
+  ];
+  bridgeSegs.forEach((seg) => {
+    addBox(2.9, 0.3, 3.6, new THREE.Vector3(brX + seg.ox, seg.oy, brZ), new THREE.Euler(0, 0, seg.tilt), crimsonWoodMat, 'wood', 1.05);
+    addBox(2.9, 0.72, 0.2, new THREE.Vector3(brX + seg.ox, seg.oy + 0.5, brZ - 1.7), new THREE.Euler(0, 0, seg.tilt), crimsonWoodMat, 'wood');
+    addBox(2.9, 0.72, 0.2, new THREE.Vector3(brX + seg.ox, seg.oy + 0.5, brZ + 1.7), new THREE.Euler(0, 0, seg.tilt), crimsonWoodMat, 'wood');
+  });
+
+  // Stone Toro Lanterns along shrine & stream path
+  const toroSpots = [
+    { x: -7.5, z: 36.0 },
+    { x: 7.5, z: 36.0 },
+    { x: 10.5, z: -4.5 },
+    { x: -16.0, z: -7.0 },
+  ];
+  toroSpots.forEach((t) => {
+    const gy = groundHeightAt(t.x, t.z);
+    addBox(0.85, 0.4, 0.85, new THREE.Vector3(t.x, gy + 0.2, t.z), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+    addCylinderBetween(new THREE.Vector3(t.x, gy + 0.3, t.z), new THREE.Vector3(t.x, gy + 1.8, t.z), 0.22, 0.18, stoneMat, 'stone', 6);
+    const firebox = new THREE.Mesh(track(new THREE.BoxGeometry(0.46, 0.46, 0.46)), lanternMat);
+    firebox.position.set(t.x, gy + 2.05, t.z);
+    sakuraGroup.add(firebox);
+    const cap = new THREE.Mesh(track(new THREE.ConeGeometry(0.75, 0.5, 4)), stoneMat);
+    cap.position.set(t.x, gy + 2.52, t.z);
+    cap.rotation.y = Math.PI / 4;
+    sakuraGroup.add(cap);
+  });
+
+  // Japanese Bamboo Grove Clusters (InstancedMesh for crisp VR performance!)
+  const bambooCount = 46;
+  const bambooGeo = track(new THREE.CylinderGeometry(0.11, 0.14, 9.5, 6));
+  const bambooMesh = new THREE.InstancedMesh(bambooGeo, bambooMat, bambooCount);
+  const bDummy = new THREE.Object3D();
+  for (let i = 0; i < bambooCount; i++) {
+    const clusterA = i < 24;
+    const cx = clusterA ? -22.0 : 18.0;
+    const cz = clusterA ? -31.0 : 30.0;
+    const bx = cx + (((i * 29) % 14) - 7) * 0.9;
+    const bz = cz + (((i * 43) % 14) - 7) * 0.9;
+    const by = groundHeightAt(bx, bz);
+    const hScale = 0.78 + (i % 5) * 0.14;
+    bDummy.position.set(bx, by + 4.4 * hScale, bz);
+    bDummy.rotation.set(((i % 3) - 1) * 0.04, i * 0.5, (((i + 1) % 3) - 1) * 0.04);
+    bDummy.scale.set(1, hScale, 1);
+    bDummy.updateMatrix();
+    bambooMesh.setMatrixAt(i, bDummy.matrix);
+  }
+  bambooMesh.instanceMatrix.needsUpdate = true;
+  bambooMesh.computeBoundingSphere();
+  sakuraGroup.add(bambooMesh);
+
+  // Distant Mount Fuji Silhouette on the Northern Horizon
+  const fujiBaseMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x5c4f73,
+      roughness: 0.96,
+      flatShading: true,
+      fog: false,
+    }),
+  );
+  const fujiSnowMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xffeef6,
+      emissive: 0x593d54,
+      emissiveIntensity: 0.18,
+      roughness: 0.8,
+      flatShading: true,
+      fog: false,
+    }),
+  );
+  const fujiCone = new THREE.Mesh(track(new THREE.ConeGeometry(84, 58, 12)), fujiBaseMat);
+  fujiCone.position.set(-8, 25, -185);
+  sakuraGroup.add(fujiCone);
+  const fujiSnow = new THREE.Mesh(track(new THREE.ConeGeometry(31, 21, 12)), fujiSnowMat);
+  fujiSnow.position.set(-8, 44.5, -185);
+  sakuraGroup.add(fujiSnow);
+
+  // 4. Starting Stump Login Hub (0, 9.0, 56.5) + Secret Hidden Hole Behind Spawn
   const hubX = 0;
   const hubZ = 56.5;
   const hubDeckY = 9.0;
-  const startSpawnPos = new THREE.Vector3(hubX, hubDeckY + 1.4, hubZ + 0.5);
+  const sakuraSpawnPos = new THREE.Vector3(hubX, hubDeckY + 1.4, hubZ + 0.5);
+  const shadowSpawnPos = new THREE.Vector3(0, 1.4, 83.0);
+  const startSpawnPos = sakuraSpawnPos.clone();
 
-  // Main wooden hub floor & foundation trunk
   addBox(12.0, 0.55, 11.0, new THREE.Vector3(hubX, hubDeckY, hubZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
   addCylinderBetween(
     new THREE.Vector3(hubX, groundHeightAt(hubX, hubZ) - 1.0, hubZ),
@@ -508,23 +817,146 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     'bark',
     10,
   );
-  // Enclosing Stump Bark Walls (Back, Left, Right + open Front Arch facing -Z valley)
-  addBox(12.0, 4.4, 0.65, new THREE.Vector3(hubX, hubDeckY + 2.3, hubZ + 5.3), new THREE.Euler(0, 0, 0), barkMat, 'bark');
+
+  // Left & Right Stump Walls + Front Exit Arch
   addBox(0.65, 4.4, 11.0, new THREE.Vector3(hubX - 5.7, hubDeckY + 2.3, hubZ), new THREE.Euler(0, 0, 0), barkMat, 'bark');
   addBox(0.65, 4.4, 11.0, new THREE.Vector3(hubX + 5.7, hubDeckY + 2.3, hubZ), new THREE.Euler(0, 0, 0), barkMat, 'bark');
-  // Front corner pillars + top arch beam + crimson balcony rails flanking exit doorway
   addBox(2.6, 4.4, 0.6, new THREE.Vector3(hubX - 4.4, hubDeckY + 2.3, hubZ - 5.2), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
   addBox(2.6, 4.4, 0.6, new THREE.Vector3(hubX + 4.4, hubDeckY + 2.3, hubZ - 5.2), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
   addBox(12.4, 0.7, 11.8, new THREE.Vector3(hubX, hubDeckY + 4.75, hubZ), new THREE.Euler(0, 0, 0), roofSlateMat, 'stone');
+
+  // Split Back Wall behind spawn to conceal a small low crawl-hole (1.4m wide x 1.15m tall) at x = 0, z = 61.8!
+  addBox(5.3, 4.4, 0.65, new THREE.Vector3(hubX - 3.35, hubDeckY + 2.3, hubZ + 5.3), new THREE.Euler(0, 0, 0), barkMat, 'bark');
+  addBox(5.3, 4.4, 0.65, new THREE.Vector3(hubX + 3.35, hubDeckY + 2.3, hubZ + 5.3), new THREE.Euler(0, 0, 0), barkMat, 'bark');
+  addBox(1.7, 3.05, 0.65, new THREE.Vector3(hubX, hubDeckY + 2.95, hubZ + 5.3), new THREE.Euler(0, 0, 0), barkMat, 'bark');
+
+  // Camouflage foliage clusters (non-colliding!) hiding the hole from casual view
+  const camoGeo = track(new THREE.DodecahedronGeometry(0.62, 0));
+  const camoOffsets = [
+    new THREE.Vector3(-0.48, hubDeckY + 0.75, hubZ + 4.9),
+    new THREE.Vector3(0.48, hubDeckY + 0.78, hubZ + 4.88),
+    new THREE.Vector3(0.0, hubDeckY + 1.18, hubZ + 4.95),
+  ];
+  camoOffsets.forEach((pos, idx) => {
+    const bush = new THREE.Mesh(camoGeo, idx === 2 ? barkMat : sakuraMat);
+    bush.position.copy(pos);
+    bush.scale.set(0.85, 0.72, 0.45);
+    bush.rotation.set(0.2, idx * 0.9, 0.15);
+    sakuraGroup.add(bush);
+  });
+
+  // Secret Hidden Chamber behind the Start Hub back wall (z = 62.0..67.0)
+  const caveFloorZ = hubZ + 7.7; // 64.2
+  addBox(5.6, 0.55, 5.2, new THREE.Vector3(hubX, hubDeckY, caveFloorZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  addBox(5.8, 0.55, 5.4, new THREE.Vector3(hubX, hubDeckY + 3.3, caveFloorZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  addBox(0.55, 3.5, 5.2, new THREE.Vector3(hubX - 2.65, hubDeckY + 1.65, caveFloorZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  addBox(0.55, 3.5, 5.2, new THREE.Vector3(hubX + 2.65, hubDeckY + 1.65, caveFloorZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  addBox(5.8, 3.5, 0.55, new THREE.Vector3(hubX, hubDeckY + 1.65, caveFloorZ + 2.5), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+
+  const secretLight = new THREE.PointLight(0xff3b3b, 1.85, 8, 2);
+  secretLight.position.set(hubX, hubDeckY + 2.4, caveFloorZ + 0.5);
+  sakuraGroup.add(secretLight);
+
+  // Button #1 (Public Secret Button inside hidden hole): Red BETA TESTER Shirt
+  const shirtPedestalPos = new THREE.Vector3(hubX, hubDeckY + 0.65, caveFloorZ + 0.8);
+  addBox(0.95, 0.82, 0.95, shirtPedestalPos, new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+
+  const redBtnMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      emissive: 0xb91c1c,
+      emissiveIntensity: 0.95,
+      roughness: 0.3,
+    }),
+  );
+  const shirtBtnMesh = new THREE.Mesh(track(new THREE.CylinderGeometry(0.24, 0.26, 0.14, 12)), redBtnMat);
+  const shirtBtnBaseY = shirtPedestalPos.y + 0.48;
+  shirtBtnMesh.position.set(shirtPedestalPos.x, shirtBtnBaseY, shirtPedestalPos.z);
+  sakuraGroup.add(shirtBtnMesh);
+
+  buttons.push({
+    id: 'beta_shirt',
+    worldPos: new THREE.Vector3(shirtPedestalPos.x, shirtBtnBaseY, shirtPedestalPos.z),
+    radius: 0.44,
+    capMesh: shirtBtnMesh,
+    baseY: shirtBtnBaseY,
+    pressAnim: 0,
+    cooldown: 0,
+  });
+
+  // Floating Mini Beta Tester Shirt Showcase right behind the pedestal
+  const miniShirtTex = track(buildMiniBetaShirtPreviewTexture());
+  const miniShirtShowcase = new THREE.Mesh(
+    track(new THREE.BoxGeometry(0.65, 0.72, 0.26)),
+    track(new THREE.MeshStandardMaterial({ map: miniShirtTex, emissive: 0x7f1d1d, emissiveIntensity: 0.35 })),
+  );
+  miniShirtShowcase.position.set(hubX, hubDeckY + 1.85, caveFloorZ + 1.75);
+  sakuraGroup.add(miniShirtShowcase);
+
+  const shirtSignTex = track(
+    buildSignTexture('BETA TESTER', 'TOUCH RED BUTTON', '#450a0a', '#ef4444', '#ffffff'),
+  );
+  const shirtSign = new THREE.Mesh(
+    track(new THREE.PlaneGeometry(1.9, 0.7)),
+    track(new THREE.MeshBasicMaterial({ map: shirtSignTex })),
+  );
+  shirtSign.position.set(hubX, hubDeckY + 2.55, caveFloorZ + 2.15);
+  shirtSign.rotation.y = Math.PI;
+  sakuraGroup.add(shirtSign);
+
+  // Button #2 (Owner / AdMiN Only Button in Start Hub): Black-and-White Pedestal
+  const adminPedestalPos = new THREE.Vector3(hubX + 3.85, hubDeckY + 0.65, hubZ + 2.8);
+  const bwFrameMat = track(
+    new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.4, metalness: 0.35, flatShading: true }),
+  );
+  const bwTrimMat = track(
+    new THREE.MeshStandardMaterial({ color: 0xf8fafc, emissive: 0xffffff, emissiveIntensity: 0.28, roughness: 0.35 }),
+  );
+  addBox(0.95, 0.82, 0.95, adminPedestalPos, new THREE.Euler(0, 0, 0), bwFrameMat, 'stone');
+  const adminBtnMesh = new THREE.Mesh(track(new THREE.CylinderGeometry(0.24, 0.26, 0.14, 12)), bwTrimMat);
+  const adminBtnBaseY = adminPedestalPos.y + 0.48;
+  adminBtnMesh.position.set(adminPedestalPos.x, adminBtnBaseY, adminPedestalPos.z);
+  sakuraGroup.add(adminBtnMesh);
+
+  buttons.push({
+    id: 'admin_badge',
+    worldPos: new THREE.Vector3(adminPedestalPos.x, adminBtnBaseY, adminPedestalPos.z),
+    radius: 0.44,
+    capMesh: adminBtnMesh,
+    baseY: adminBtnBaseY,
+    pressAnim: 0,
+    cooldown: 0,
+  });
+
+  const miniAdminTex = track(buildAdminPedestalPreviewTexture());
+  const miniAdminShowcase = new THREE.Mesh(
+    track(new THREE.BoxGeometry(0.62, 0.32, 0.08)),
+    track(new THREE.MeshBasicMaterial({ map: miniAdminTex })),
+  );
+  miniAdminShowcase.position.set(adminPedestalPos.x, hubDeckY + 1.72, adminPedestalPos.z);
+  sakuraGroup.add(miniAdminShowcase);
+
+  const adminSignTex = track(
+    buildSignTexture('AdMiN BADGE', 'OWNER ONLY BUTTON', '#09090b', '#ffffff', '#ffffff'),
+  );
+  const adminSign = new THREE.Mesh(
+    track(new THREE.PlaneGeometry(1.75, 0.65)),
+    track(new THREE.MeshBasicMaterial({ map: adminSignTex })),
+  );
+  adminSign.position.set(adminPedestalPos.x, hubDeckY + 2.35, adminPedestalPos.z);
+  adminSign.rotation.y = -Math.PI * 0.72;
+  sakuraGroup.add(adminSign);
+
   // Warm Hub Lantern
   const hubLantern = new THREE.Mesh(track(new THREE.CylinderGeometry(0.36, 0.36, 0.85, 8)), lanternMat);
   hubLantern.position.set(hubX + 3.6, hubDeckY + 3.6, hubZ - 3.6);
-  scene.add(hubLantern);
+  sakuraGroup.add(hubLantern);
   const hubGlow = new THREE.PointLight(0xffb454, 1.5, 14, 2);
   hubGlow.position.set(hubX + 3.6, hubDeckY + 3.3, hubZ - 3.6);
-  scene.add(hubGlow);
+  sakuraGroup.add(hubGlow);
+  lanternLights.push(hubGlow);
 
-  // Smooth Exit Launch Ramp descending out of the Starting Hub doorway into the arena
+  // Smooth Exit Launch Ramp descending out of Starting Hub into the arena
   addBox(
     4.6,
     0.45,
@@ -547,38 +979,11 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
   addBox(5.2, 0.45, 7.8, new THREE.Vector3(pinchLeftX - 1.8, 13.1, pinchZ), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
 
   // 6. East Wall-Run Plank Corridor & Launch Ramp
-  addBox(
-    0.55,
-    6.4,
-    14.0,
-    new THREE.Vector3(35.0, 3.6, 8.0),
-    new THREE.Euler(0, -0.18, 0.34),
-    woodMat,
-    'wood',
-    1.1,
-  );
-  addBox(
-    0.55,
-    7.0,
-    13.5,
-    new THREE.Vector3(38.0, 6.2, -11.0),
-    new THREE.Euler(0, 0.22, 0.28),
-    woodMat,
-    'wood',
-    1.12,
-  );
-  addBox(
-    4.6,
-    0.45,
-    8.5,
-    new THREE.Vector3(27.0, 1.7, 21.0),
-    new THREE.Euler(-0.44, 0.22, 0),
-    crimsonWoodMat,
-    'wood',
-    1.16,
-  );
+  addBox(0.55, 6.4, 14.0, new THREE.Vector3(35.0, 3.6, 8.0), new THREE.Euler(0, -0.18, 0.34), woodMat, 'wood', 1.1);
+  addBox(0.55, 7.0, 13.5, new THREE.Vector3(38.0, 6.2, -11.0), new THREE.Euler(0, 0.22, 0.28), woodMat, 'wood', 1.12);
+  addBox(4.6, 0.45, 8.5, new THREE.Vector3(27.0, 1.7, 21.0), new THREE.Euler(-0.44, 0.22, 0), crimsonWoodMat, 'wood', 1.16);
 
-  // 7. All Inside-Map Satellite & Clearing Sakura Trees (100% Touchable!)
+  // 7. All Inside-Map Satellite Sakura Trees
   const insideTrees = [
     { x: -34.0, z: -28.0, h: 14.5, deckY: 7.4 },
     { x: 2.0, z: -42.0, h: 15.5, deckY: 9.2 },
@@ -602,15 +1007,7 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     );
 
     if (st.deckY !== null) {
-      addBox(
-        6.2,
-        0.45,
-        6.2,
-        new THREE.Vector3(st.x, st.deckY, st.z),
-        new THREE.Euler(0, idx * 0.4, 0),
-        woodMat,
-        'wood',
-      );
+      addBox(6.2, 0.45, 6.2, new THREE.Vector3(st.x, st.deckY, st.z), new THREE.Euler(0, idx * 0.4, 0), woodMat, 'wood');
     }
 
     for (let b = 0; b < 2; b++) {
@@ -624,13 +1021,7 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
       addCylinderBetween(limbStart, limbEnd, 0.5, 0.28, barkMat, 'bark', 7);
     }
 
-    addTouchableSakuraCrown(
-      new THREE.Vector3(st.x, baseY + st.h + 0.6, st.z),
-      1.75,
-      1.02,
-      1.75,
-      blossomGeo,
-    );
+    addTouchableSakuraCrown(new THREE.Vector3(st.x, baseY + st.h + 0.6, st.z), 1.75, 1.02, 1.75, blossomGeo);
   });
 
   // Elevated Plank Bridges connecting Giant Sakura Tree -> Pagoda -> Satellite Decks
@@ -639,7 +1030,7 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
   addBox(2.4, 0.35, 22.0, new THREE.Vector3(-16.0, 8.4, -35.0), new THREE.Euler(-0.1, -1.2, 0), woodMat, 'wood');
   addBox(2.5, 0.35, 19.5, new THREE.Vector3(-33.5, 10.2, -6.0), new THREE.Euler(-0.34, 0.04, 0), woodMat, 'wood');
 
-  // 8. Only 2 Clean Low-Poly Boulders
+  // 8. Clean Low-Poly Boulders
   const rockGeo = track(new THREE.DodecahedronGeometry(1, 0));
   const boulderSpots = [
     { x: -18.0, z: 21.0, s: 1.65 },
@@ -661,7 +1052,7 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     cap.scale.set(b.s * 0.72, b.s * 0.48, b.s * 0.68);
     cap.castShadow = true;
     cap.receiveShadow = true;
-    scene.add(cap);
+    sakuraGroup.add(cap);
   });
 
   // 9. Hanging Paper Lantern Posts & Connecting Ropes
@@ -694,11 +1085,12 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     );
     const lantern = new THREE.Mesh(lanternBodyGeo, lanternMat);
     lantern.position.set(armX, gy + 2.9, lp.z);
-    scene.add(lantern);
+    sakuraGroup.add(lantern);
 
-    const glow = new THREE.PointLight(0xffb454, 1.25, 12, 2);
+    const glow = new THREE.PointLight(0xffb454, 1.35, 14, 2);
     glow.position.set(armX, gy + 2.85, lp.z);
-    scene.add(glow);
+    sakuraGroup.add(glow);
+    lanternLights.push(glow);
   });
 
   const ropeSpanA = new THREE.CatmullRomCurve3([
@@ -707,9 +1099,9 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     new THREE.Vector3(13.0, groundHeightAt(13.0, 8.0) + 3.4, 8.0),
   ]);
   const ropeMeshA = new THREE.Mesh(track(new THREE.TubeGeometry(ropeSpanA, 22, 0.05, 5, false)), ropeMat);
-  scene.add(ropeMeshA);
+  sakuraGroup.add(ropeMeshA);
 
-  // 10. Tall Pushable Canyon Perimeter Cliff Walls (36-segment ring at r = 68.0m, past 50m altitude)
+  // 10. Tall Pushable Canyon Perimeter Cliff Walls
   const perimeterSegs = 36;
   const perimeterRadius = 68.0;
   for (let i = 0; i < perimeterSegs; i++) {
@@ -728,12 +1120,12 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
       stoneMat,
       'stone',
       1.14,
-      scene,
+      sakuraGroup,
       false,
     );
   }
 
-  // 11. Instanced Outside-Map Sakura Forest Ring (r = 78..146m — strictly non-usable, zero colliders)
+  // 11. Instanced Outside-Map Sakura Forest Ring
   const treeCount = 84;
   const outerTrunkGeo = track(new THREE.CylinderGeometry(0.85, 1.4, 21, 7));
   const outerCrownGeo = track(new THREE.DodecahedronGeometry(4.8, 0));
@@ -773,18 +1165,18 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
   if (outerCrowns.instanceColor) outerCrowns.instanceColor.needsUpdate = true;
   outerTrunks.computeBoundingSphere();
   outerCrowns.computeBoundingSphere();
-  scene.add(outerTrunks);
-  scene.add(outerCrowns);
+  sakuraGroup.add(outerTrunks);
+  sakuraGroup.add(outerCrowns);
 
-  // 12. Floating Sunset Fireflies & Blossom Motes across 2x valley
-  const moteCount = 140;
+  // 12. Floating Fireflies + Drifting Sakura Petals
+  const moteCount = 180;
   const motePositions = new Float32Array(moteCount * 3);
   const moteBaseY = new Float32Array(moteCount);
   for (let i = 0; i < moteCount; i++) {
-    const a = (i / moteCount) * Math.PI * 2 * 4;
+    const a = (i / moteCount) * Math.PI * 2 * 5;
     const r = 6 + ((i * 19) % 54);
     motePositions[i * 3] = Math.cos(a) * r;
-    const y = 1.4 + ((i * 23) % 140) * 0.12;
+    const y = 1.2 + ((i * 23) % 145) * 0.12;
     motePositions[i * 3 + 1] = y;
     moteBaseY[i] = y;
     motePositions[i * 3 + 2] = Math.sin(a) * r;
@@ -794,126 +1186,662 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
   const moteMat = track(
     new THREE.PointsMaterial({
       color: 0xffdf78,
-      size: 0.22,
+      size: 0.24,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.88,
     }),
   );
   const motes = new THREE.Points(moteGeo, moteMat);
-  scene.add(motes);
+  sakuraGroup.add(motes);
 
-  // Smart Parkour Perches for AI Stars across the 2x valley
-  const aiPerches: THREE.Vector3[] = [
-    new THREE.Vector3(19.5, 4.0, -13.5), // Pagoda ramp
-    new THREE.Vector3(26.0, 6.0, -25.0), // Pagoda deck
-    new THREE.Vector3(10.0, 6.4, -19.5), // Bridge to Sakura tree
-    new THREE.Vector3(-6.0, 7.2, -7.0), // Giant Sakura branch
-    new THREE.Vector3(2.0, 9.8, -42.0), // North Sakura deck
-    new THREE.Vector3(-34.0, 8.0, -28.0), // West Sakura deck
-    new THREE.Vector3(27.0, 2.5, 21.0), // East Launch ramp
-    new THREE.Vector3(0.0, 9.8, 56.5), // Start Hub deck
+  // Falling sakura blossom petals across valley
+  const petalCount = 120;
+  const petalPositions = new Float32Array(petalCount * 3);
+  for (let i = 0; i < petalCount; i++) {
+    const a = i * 2.4;
+    const r = 4 + ((i * 17) % 52);
+    petalPositions[i * 3] = Math.cos(a) * r;
+    petalPositions[i * 3 + 1] = 2 + ((i * 13) % 18);
+    petalPositions[i * 3 + 2] = Math.sin(a) * r;
+  }
+  const petalGeo = track(new THREE.BufferGeometry());
+  petalGeo.setAttribute('position', new THREE.BufferAttribute(petalPositions, 3));
+  const petalMat = track(
+    new THREE.PointsMaterial({
+      color: 0xffb7cf,
+      size: 0.2,
+      transparent: true,
+      opacity: 0.8,
+    }),
+  );
+  const petals = new THREE.Points(petalGeo, petalMat);
+  sakuraGroup.add(petals);
+
+  // Connected Parkour Waypoints for Sakura Infection AI Wayfinder
+  const sakuraPerches: THREE.Vector3[] = [
+    new THREE.Vector3(-4.0, 0.8, 18.0),
+    new THREE.Vector3(19.5, 4.2, -13.5),
+    new THREE.Vector3(26.0, 6.2, -25.0),
+    new THREE.Vector3(10.0, 6.4, -19.5),
+    new THREE.Vector3(-6.0, 7.6, -7.0),
+    new THREE.Vector3(2.0, 9.8, -42.0),
+    new THREE.Vector3(-34.0, 8.0, -28.0),
+    new THREE.Vector3(27.0, 2.5, 21.0),
+    new THREE.Vector3(0.0, 4.0, 38.0),
+    new THREE.Vector3(0.0, 9.8, 55.5),
   ];
 
-  // 13. In-World Wooden Welcome & Scoreboard Stand right inside the Start Hub!
+  // Massive Shadow Hunt Corridor + 6 Hiding Rooms Waypoint List
+  const hallwayGridX = [-60, -30, 0, 30, 60];
+  const hallwayGridZ = [-60, -20, 20, 60];
+  const hallwayPerches: THREE.Vector3[] = [];
+  for (const gz of hallwayGridZ) {
+    for (const gx of hallwayGridX) {
+      hallwayPerches.push(new THREE.Vector3(gx, 1.5, gz));
+    }
+  }
+  const hidingRoomsMeta = [
+    { cx: -45, cz: 40, label: 'BUNKER ROOM', doors: [{ x: -60, z: 40 }, { x: -45, z: 60 }] },
+    { cx: 15, cz: 40, label: 'STORAGE ROOM', doors: [{ x: 0, z: 40 }, { x: 15, z: 60 }] },
+    { cx: -15, cz: 0, label: 'BOILER ROOM', doors: [{ x: 0, z: 0 }, { x: -15, z: -20 }] },
+    { cx: 45, cz: 0, label: 'MEDICAL WING', doors: [{ x: 30, z: 0 }, { x: 45, z: -20 }] },
+    { cx: -45, cz: -40, label: 'LOCKER ROOM', doors: [{ x: -30, z: -40 }, { x: -45, z: -20 }] },
+    { cx: 15, cz: -40, label: 'DARK VAULT', doors: [{ x: 0, z: -40 }, { x: 15, z: -20 }] },
+  ];
+  for (const rm of hidingRoomsMeta) {
+    hallwayPerches.push(new THREE.Vector3(rm.cx, 1.5, rm.cz));
+    for (const dr of rm.doors) {
+      hallwayPerches.push(new THREE.Vector3(dr.x, 1.5, dr.z));
+    }
+  }
+  const aiPerches: THREE.Vector3[] = [...sakuraPerches];
+
+  // 13. In-World Wooden Welcome & Player Roster Stand right inside the Start Hub!
   const boardPos = new THREE.Vector3(-3.3, hubDeckY + 0.25, hubZ - 2.6);
   const boardGroup = new THREE.Group();
   boardGroup.position.copy(boardPos);
   boardGroup.rotation.y = 0.55;
-  scene.add(boardGroup);
+  sakuraGroup.add(boardGroup);
 
   const postGeo = track(new THREE.CylinderGeometry(0.09, 0.11, 2.2, 6));
   const leftPost = new THREE.Mesh(postGeo, crimsonWoodMat);
-  leftPost.position.set(-1.15, 1.1, 0);
+  leftPost.position.set(-1.25, 1.1, 0);
   boardGroup.add(leftPost);
 
   const rightPost = new THREE.Mesh(postGeo, crimsonWoodMat);
-  rightPost.position.set(1.15, 1.1, 0);
+  rightPost.position.set(1.25, 1.1, 0);
   boardGroup.add(rightPost);
 
-  const frameBox = new THREE.Mesh(track(new THREE.BoxGeometry(2.55, 1.45, 0.14)), woodMat);
-  frameBox.position.set(0, 1.55, 0);
+  const frameBox = new THREE.Mesh(track(new THREE.BoxGeometry(2.8, 1.65, 0.14)), woodMat);
+  frameBox.position.set(0, 1.65, 0);
   boardGroup.add(frameBox);
 
-  const roofCap = new THREE.Mesh(track(new THREE.BoxGeometry(2.85, 0.16, 0.44)), roofSlateMat);
-  roofCap.position.set(0, 2.32, 0.04);
+  const roofCap = new THREE.Mesh(track(new THREE.BoxGeometry(3.1, 0.16, 0.44)), roofSlateMat);
+  roofCap.position.set(0, 2.52, 0.04);
   boardGroup.add(roofCap);
 
   const sbCanvas = document.createElement('canvas');
-  sbCanvas.width = 640;
-  sbCanvas.height = 360;
+  sbCanvas.width = 768;
+  sbCanvas.height = 448;
   const sbCtx = sbCanvas.getContext('2d')!;
   const sbTex = track(new THREE.CanvasTexture(sbCanvas));
   sbTex.colorSpace = THREE.SRGBColorSpace;
   const sbScreen = new THREE.Mesh(
-    track(new THREE.PlaneGeometry(2.35, 1.25)),
-    track(
-      new THREE.MeshBasicMaterial({
-        map: sbTex,
-      }),
-    ),
+    track(new THREE.PlaneGeometry(2.58, 1.45)),
+    track(new THREE.MeshBasicMaterial({ map: sbTex })),
   );
-  sbScreen.position.set(0, 1.55, 0.08);
+  sbScreen.position.set(0, 1.65, 0.08);
   boardGroup.add(sbScreen);
 
+  // ============================================================================
+  // 14. HUGE SCARY SHADOW HUNT FACILITY (176m x 186m, BIGGER THAN TAG!) + 6 HIDING ROOMS
+  // ============================================================================
+  const hallFloorMat = track(
+    new THREE.MeshStandardMaterial({
+      map: textures.stone,
+      color: 0x3b3847,
+      roughness: 0.78,
+      metalness: 0.14,
+      flatShading: true,
+    }),
+  );
+  const hallWallMat = track(
+    new THREE.MeshStandardMaterial({
+      map: textures.stone,
+      color: 0x4b4759,
+      roughness: 0.85,
+      metalness: 0.08,
+      flatShading: true,
+    }),
+  );
+  const hallTrimMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x1b1721,
+      roughness: 0.62,
+      metalness: 0.35,
+      flatShading: true,
+    }),
+  );
+  const hallCeilingMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x121017,
+      roughness: 0.94,
+      metalness: 0.05,
+      flatShading: true,
+    }),
+  );
+  const lockerMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x2a313a,
+      roughness: 0.55,
+      metalness: 0.45,
+      flatShading: true,
+    }),
+  );
+  const crateMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x3b2c20,
+      map: textures.wood,
+      roughness: 0.88,
+      flatShading: true,
+    }),
+  );
+  const bloodGrimeMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x4a0808,
+      emissive: 0x220202,
+      emissiveIntensity: 0.35,
+      roughness: 0.9,
+      flatShading: true,
+    }),
+  );
+
+  const addHallBox = (
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.Material = hallWallMat,
+    surface: SurfaceType = 'stone',
+  ) =>
+    addBox(
+      w,
+      h,
+      d,
+      new THREE.Vector3(x, y, z),
+      new THREE.Euler(0, 0, 0),
+      mat,
+      surface,
+      1.0,
+      hallwayGroup,
+      false,
+      hallwayColliders,
+    );
+
+  // Huge Facility Floor Slab (176m x 186m, top y = 0) & Overhead Ceiling Slab (y = 4.6)
+  addHallBox(176.0, 0.5, 186.0, 0, -0.25, 4.0, hallFloorMat, 'stone');
+  addHallBox(176.0, 0.5, 186.0, 0, 4.85, 4.0, hallCeilingMat, 'stone');
+
+  // Outer Perimeter Concrete Fortress Walls (x = ±63, z = -63, z = +63 with airlock gap)
+  addHallBox(128.0, 4.6, 1.0, 0, 2.3, -63.1, hallWallMat);
+  addHallBox(1.0, 4.6, 128.0, -63.1, 2.3, 0, hallWallMat);
+  addHallBox(1.0, 4.6, 128.0, 63.1, 2.3, 0, hallWallMat);
+  // South Perimeter around x = ±2.6 airlock throat
+  addHallBox(60.5, 4.6, 1.0, -32.85, 2.3, 63.1, hallWallMat);
+  addHallBox(60.5, 4.6, 1.0, 32.85, 2.3, 63.1, hallWallMat);
+
+  // Entry Throat (z = 63..76) connecting facility to Safe Spawn Airlock
+  addHallBox(0.8, 4.6, 13.0, -3.0, 2.3, 69.5, hallWallMat);
+  addHallBox(0.8, 4.6, 13.0, 3.0, 2.3, 69.5, hallWallMat);
+
+  // Safe Spawn Airlock Chamber (x in [-7, 7], z in [76, 90], spawn = (0, 1.4, 83.0))
+  addHallBox(14.8, 4.6, 0.9, 0, 2.3, 90.45, hallWallMat);
+  addHallBox(0.9, 4.6, 14.8, -7.45, 2.3, 83.0, hallWallMat);
+  addHallBox(0.9, 4.6, 14.8, 7.45, 2.3, 83.0, hallWallMat);
+  addHallBox(4.8, 4.6, 0.9, -5.0, 2.3, 75.6, hallWallMat);
+  addHallBox(4.8, 4.6, 0.9, 5.0, 2.3, 75.6, hallWallMat);
+  addHallBox(5.4, 1.1, 0.9, 0, 4.05, 75.6, hallTrimMat);
+
+  // 12 Interior Sectors (4 cols x 3 rows): 6 Hiding Rooms + 6 Solid Pillar Sectors
+  const colCenters = [-45, -15, 15, 45];
+  const rowCenters = [40, 0, -40];
+  const blockW = 24.8; // x span: ±12.4
+  const blockD = 34.8; // z span: ±17.4
+  const wallT = 0.7;
+  const doorW = 4.6;
+
+  const buildHidingRoomSector = (
+    cx: number,
+    cz: number,
+    label: string,
+    openWest: boolean,
+    openEast: boolean,
+    openSouth: boolean,
+    openNorth: boolean,
+  ) => {
+    const hw = blockW * 0.5;
+    const hd = blockD * 0.5;
+
+    // West Wall (either solid or split with 4.6m doorway at cz)
+    if (openWest) {
+      const segD = (blockD - doorW) * 0.5;
+      addHallBox(wallT, 4.6, segD, cx - hw + wallT * 0.5, 2.3, cz - (doorW * 0.5 + segD * 0.5));
+      addHallBox(wallT, 4.6, segD, cx - hw + wallT * 0.5, 2.3, cz + (doorW * 0.5 + segD * 0.5));
+      addHallBox(wallT, 1.0, doorW, cx - hw + wallT * 0.5, 4.1, cz, hallTrimMat);
+    } else {
+      addHallBox(wallT, 4.6, blockD, cx - hw + wallT * 0.5, 2.3, cz);
+    }
+
+    // East Wall
+    if (openEast) {
+      const segD = (blockD - doorW) * 0.5;
+      addHallBox(wallT, 4.6, segD, cx + hw - wallT * 0.5, 2.3, cz - (doorW * 0.5 + segD * 0.5));
+      addHallBox(wallT, 4.6, segD, cx + hw - wallT * 0.5, 2.3, cz + (doorW * 0.5 + segD * 0.5));
+      addHallBox(wallT, 1.0, doorW, cx + hw - wallT * 0.5, 4.1, cz, hallTrimMat);
+    } else {
+      addHallBox(wallT, 4.6, blockD, cx + hw - wallT * 0.5, 2.3, cz);
+    }
+
+    // North Wall (-Z)
+    if (openNorth) {
+      const segW = (blockW - doorW) * 0.5;
+      addHallBox(segW, 4.6, wallT, cx - (doorW * 0.5 + segW * 0.5), 2.3, cz - hd + wallT * 0.5);
+      addHallBox(segW, 4.6, wallT, cx + (doorW * 0.5 + segW * 0.5), 2.3, cz - hd + wallT * 0.5);
+      addHallBox(doorW, 1.0, wallT, cx, 4.1, cz - hd + wallT * 0.5, hallTrimMat);
+    } else {
+      addHallBox(blockW, 4.6, wallT, cx, 2.3, cz - hd + wallT * 0.5);
+    }
+
+    // South Wall (+Z)
+    if (openSouth) {
+      const segW = (blockW - doorW) * 0.5;
+      addHallBox(segW, 4.6, wallT, cx - (doorW * 0.5 + segW * 0.5), 2.3, cz + hd - wallT * 0.5);
+      addHallBox(segW, 4.6, wallT, cx + (doorW * 0.5 + segW * 0.5), 2.3, cz + hd - wallT * 0.5);
+      addHallBox(doorW, 1.0, wallT, cx, 4.1, cz + hd - wallT * 0.5, hallTrimMat);
+    } else {
+      addHallBox(blockW, 4.6, wallT, cx, 2.3, cz + hd - wallT * 0.5);
+    }
+
+    // Interior Hiding Cover: Steel Locker Row, Stacked Crates & Dark Support Pillars
+    addHallBox(4.8, 2.8, 1.4, cx - 6.5, 1.4, cz - 10.2, lockerMat, 'stone');
+    addHallBox(4.8, 2.8, 1.4, cx + 6.5, 1.4, cz + 10.2, lockerMat, 'stone');
+    addHallBox(2.4, 1.8, 2.4, cx - 7.5, 0.9, cz + 8.5, crateMat, 'wood');
+    addHallBox(1.8, 1.5, 1.8, cx - 7.3, 2.55, cz + 8.5, crateMat, 'wood');
+    addHallBox(2.2, 1.9, 2.2, cx + 7.2, 0.95, cz - 8.5, crateMat, 'wood');
+    addHallBox(1.5, 4.6, 1.5, cx - 4.2, 2.3, cz - 2.5, hallTrimMat, 'stone');
+    addHallBox(1.5, 4.6, 1.5, cx + 4.2, 2.3, cz + 2.5, hallTrimMat, 'stone');
+
+    // Eerie Room Sign inside near doorway
+    const roomSignTex = track(
+      buildSignTexture(label, 'TURN OFF LIGHT [A] TO HIDE', '#0d060a', '#b91c1c', '#fca5a5'),
+    );
+    const roomSign = new THREE.Mesh(
+      track(new THREE.PlaneGeometry(3.2, 0.72)),
+      track(new THREE.MeshBasicMaterial({ map: roomSignTex })),
+    );
+    roomSign.position.set(cx, 3.25, cz);
+    hallwayGroup.add(roomSign);
+  };
+
+  // Place the 6 Hiding Rooms + 6 Solid Pillar Blocks
+  const hidingMap = new Map<string, { label: string; w: boolean; e: boolean; s: boolean; n: boolean }>([
+    ['0,0', { label: 'BUNKER ROOM', w: true, e: false, s: true, n: false }],
+    ['2,0', { label: 'STORAGE ROOM', w: true, e: false, s: true, n: false }],
+    ['1,1', { label: 'BOILER ROOM', w: false, e: true, s: false, n: true }],
+    ['3,1', { label: 'MEDICAL WING', w: true, e: false, s: false, n: true }],
+    ['0,2', { label: 'LOCKER ROOM', w: false, e: true, s: true, n: false }],
+    ['2,2', { label: 'DARK VAULT', w: true, e: false, s: true, n: false }],
+  ]);
+
+  for (let r = 0; r < rowCenters.length; r++) {
+    for (let c = 0; c < colCenters.length; c++) {
+      const cx = colCenters[c];
+      const cz = rowCenters[r];
+      const cfg = hidingMap.get(`${c},${r}`);
+      if (cfg) {
+        buildHidingRoomSector(cx, cz, cfg.label, cfg.w, cfg.e, cfg.s, cfg.n);
+      } else {
+        addHallBox(blockW, 4.6, blockD, cx, 2.3, cz, hallWallMat);
+      }
+    }
+  }
+
+  // Scary Grime / Blood-Rust Floor Marks & Industrial Overhead Pipes along 125m Corridors
+  const pipeGeoX = track(new THREE.CylinderGeometry(0.11, 0.11, 124.0, 6));
+  pipeGeoX.rotateZ(Math.PI / 2);
+  hallwayGridZ.forEach((pz) => {
+    const p = new THREE.Mesh(pipeGeoX, hallTrimMat);
+    p.position.set(0, 4.35, pz);
+    hallwayGroup.add(p);
+  });
+  const pipeGeoZ = track(new THREE.CylinderGeometry(0.11, 0.11, 124.0, 6));
+  pipeGeoZ.rotateX(Math.PI / 2);
+  hallwayGridX.forEach((px) => {
+    const p = new THREE.Mesh(pipeGeoZ, hallTrimMat);
+    p.position.set(px, 4.22, 0);
+    hallwayGroup.add(p);
+  });
+
+  // Eerie corridor floor stains (non-colliding decals raised +0.025m)
+  const stainGeo = track(new THREE.CircleGeometry(1.35, 8));
+  stainGeo.rotateX(-Math.PI / 2);
+  [
+    [-30, 18],
+    [0, -18],
+    [30, 42],
+    [-45, 42],
+    [15, -36],
+    [0, 56],
+  ].forEach(([sx, sz], i) => {
+    const stain = new THREE.Mesh(stainGeo, bloodGrimeMat);
+    stain.position.set(sx, 0.025, sz);
+    stain.scale.set(1 + (i % 3) * 0.4, 1, 0.7 + (i % 2) * 0.5);
+    hallwayGroup.add(stain);
+  });
+
+  // Airlock Flashlight Warning Sign & Live Room Roster Monitor Screen inside Spawn Airlock
+  const hallHintTex = track(
+    buildSignTexture('SHADOW HUNT FACILITY', 'NO TIMER · PRESS [A] LIGHT · HIDE IN ROOMS', '#140509', '#ef4444', '#fecaca'),
+  );
+  const hallHintSign = new THREE.Mesh(
+    track(new THREE.PlaneGeometry(4.2, 0.85)),
+    track(new THREE.MeshBasicMaterial({ map: hallHintTex })),
+  );
+  hallHintSign.position.set(0, 3.85, 76.12);
+  hallwayGroup.add(hallHintSign);
+
+  const hallMonitorScreen = new THREE.Mesh(
+    track(new THREE.PlaneGeometry(2.8, 1.55)),
+    track(new THREE.MeshBasicMaterial({ map: sbTex })),
+  );
+  hallMonitorScreen.position.set(-4.7, 2.05, 76.12);
+  hallwayGroup.add(hallMonitorScreen);
+
+  // Scary Warning Signs at Key Corridor Junctions
+  const warnTex = track(
+    buildSignTexture('DO NOT MAKE A SOUND', 'IT HUNTS BY NOISE · FIND A ROOM', '#190306', '#dc2626', '#fca5a5'),
+  );
+  const warnMat = track(new THREE.MeshBasicMaterial({ map: warnTex }));
+  [
+    { x: 0, y: 2.5, z: 62.55, ry: Math.PI },
+    { x: 0, y: 2.5, z: -62.55, ry: 0 },
+  ].forEach((w) => {
+    const m = new THREE.Mesh(track(new THREE.PlaneGeometry(3.4, 0.8)), warnMat);
+    m.position.set(w.x, w.y, w.z);
+    m.rotation.y = w.ry;
+    hallwayGroup.add(m);
+  });
+
+  // Flickering Dim Blood-Red Emergency Sconces across the Huge Facility (6 lights for fast 90 FPS VR)
+  const sconceMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x7f1d1d,
+      emissive: 0xef4444,
+      emissiveIntensity: 2.1,
+      roughness: 0.3,
+    }),
+  );
+  const sconceGeo = track(new THREE.BoxGeometry(0.32, 0.16, 0.32));
+  const sconceSpots = [
+    { x: 0, y: 4.35, z: 83.0, base: 1.35, dist: 14 },
+    { x: 0, y: 4.35, z: 20.0, base: 0.85, dist: 16 },
+    { x: 0, y: 4.35, z: -20.0, base: 0.85, dist: 16 },
+    { x: -45, y: 4.35, z: 40.0, base: 0.75, dist: 15 },
+    { x: 45, y: 4.35, z: 0.0, base: 0.75, dist: 15 },
+    { x: -45, y: 4.35, z: -40.0, base: 0.75, dist: 15 },
+  ];
+  sconceSpots.forEach((s, idx) => {
+    const lamp = new THREE.Mesh(sconceGeo, sconceMat);
+    lamp.position.set(s.x, 4.5, s.z);
+    hallwayGroup.add(lamp);
+
+    const pLight = new THREE.PointLight(0xdc2626, s.base, s.dist, 1.8);
+    pLight.position.set(s.x, s.y, s.z);
+    hallwayGroup.add(pLight);
+    sconceLights.push({ light: pLight, phase: idx * 1.9, base: s.base });
+  });
+
+  // Floating Crimson Dust Motes drifting through the 176m Dark Facility
+  const hallMoteCount = 220;
+  const hallMotePos = new Float32Array(hallMoteCount * 3);
+  for (let i = 0; i < hallMoteCount; i++) {
+    hallMotePos[i * 3] = ((i * 59) % 124) - 62;
+    hallMotePos[i * 3 + 1] = 0.4 + ((i * 19) % 38) * 0.1;
+    hallMotePos[i * 3 + 2] = ((i * 71) % 148) - 62;
+  }
+  const hallMoteGeo = track(new THREE.BufferGeometry());
+  hallMoteGeo.setAttribute('position', new THREE.BufferAttribute(hallMotePos, 3));
+  const hallMotes = new THREE.Points(
+    hallMoteGeo,
+    track(new THREE.PointsMaterial({ color: 0xef4444, size: 0.14, transparent: true, opacity: 0.56 })),
+  );
+  hallwayGroup.add(hallMotes);
+
+  // Sky textures for dual mode theme switching
+  const makeSkyTexture = (stops: [number, string][]) => {
+    const skyCanvas = document.createElement('canvas');
+    skyCanvas.width = 4;
+    skyCanvas.height = 256;
+    const sCtx = skyCanvas.getContext('2d')!;
+    const grad = sCtx.createLinearGradient(0, 0, 0, 256);
+    for (const [offset, col] of stops) grad.addColorStop(offset, col);
+    sCtx.fillStyle = grad;
+    sCtx.fillRect(0, 0, 4, 256);
+    const tex = track(new THREE.CanvasTexture(skyCanvas));
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  };
+
+  const sakuraSkyTex = makeSkyTexture([
+    [0.0, '#785a94'],
+    [0.32, '#e79ab0'],
+    [0.62, '#f7ba9c'],
+    [0.84, '#ffe3a8'],
+    [1.0, '#ffd49b'],
+  ]);
+  const horrorSkyTex = makeSkyTexture([
+    [0.0, '#010103'],
+    [0.5, '#040207'],
+    [1.0, '#090308'],
+  ]);
+
+  const getSpawnPos = (mode: GameMode) =>
+    mode === 'shadow_hunt' ? shadowSpawnPos : sakuraSpawnPos;
+
+  const getBoundsRadius = () => (activeMode === 'shadow_hunt' ? 105.0 : 68.5);
+
+  const isInHidingRoom = (pos: THREE.Vector3): boolean => {
+    for (const rm of hidingRoomsMeta) {
+      if (Math.abs(pos.x - rm.cx) < 11.4 && Math.abs(pos.z - rm.cz) < 16.4) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const setModeTheme = (mode: GameMode) => {
+    activeMode = mode;
+    const isHorror = mode === 'shadow_hunt';
+    sakuraGroup.visible = !isHorror;
+    hallwayGroup.visible = isHorror;
+    activeColliders = isHorror ? hallwayColliders : sakuraColliders;
+
+    const targetPerches = isHorror ? hallwayPerches : sakuraPerches;
+    aiPerches.length = 0;
+    targetPerches.forEach((p) => aiPerches.push(p));
+    startSpawnPos.copy(isHorror ? shadowSpawnPos : sakuraSpawnPos);
+
+    if (lighting) {
+      const skyMat = lighting.skyDome.material as THREE.MeshBasicMaterial;
+      skyMat.map = isHorror ? horrorSkyTex : sakuraSkyTex;
+      skyMat.needsUpdate = true;
+
+      if (isHorror) {
+        scene.background = new THREE.Color(0x010103);
+        scene.fog = new THREE.FogExp2(0x020105, 0.044);
+        lighting.hemiLight.color.setHex(0x111420);
+        lighting.hemiLight.groundColor.setHex(0x040306);
+        lighting.hemiLight.intensity = 0.18;
+        lighting.sunLight.intensity = 0.0;
+        lighting.rimLight.intensity = 0.0;
+      } else {
+        scene.background = new THREE.Color(0xebb0b8);
+        scene.fog = new THREE.FogExp2(0xebb0b8, 0.0042);
+        lighting.hemiLight.color.setHex(0xf3bfd4);
+        lighting.hemiLight.groundColor.setHex(0x3b4d31);
+        lighting.hemiLight.intensity = 0.92;
+        lighting.sunLight.color.setHex(0xffd8a8);
+        lighting.sunLight.intensity = 1.98;
+        lighting.rimLight.color.setHex(0xd4a4e8);
+        lighting.rimLight.intensity = 0.55;
+      }
+    }
+
+    terrainMat.color.setHex(0xffffff);
+    sakuraMat.color.setHex(0xffffff);
+    barkMat.color.setHex(0xffffff);
+    woodMat.color.setHex(0xffffff);
+    stoneMat.color.setHex(0xffffff);
+    lanternMat.emissive.setHex(0xffaa44);
+    lanternLights.forEach((l) => l.color.setHex(0xffb454));
+
+    moteMat.color.setHex(0xffdf78);
+    petalMat.color.setHex(0xffb7cf);
+    petalMat.opacity = 0.82;
+  };
+
   const updateScoreboard = (lines: {
+    mode: GameMode;
     vrUsername: string;
     roomCode: string;
     statusLine: string;
     metaLine: string;
     hintLine: string;
+    playersList?: { name: string; isLava: boolean; isSelf: boolean; isAdmin?: boolean }[];
   }) => {
-    sbCtx.fillStyle = '#1b1318';
-    sbCtx.fillRect(0, 0, 640, 360);
-    sbCtx.strokeStyle = '#f59e0b';
+    const isHorror = lines.mode === 'shadow_hunt';
+    sbCtx.fillStyle = isHorror ? '#12060a' : '#181116';
+    sbCtx.fillRect(0, 0, 768, 448);
+    sbCtx.strokeStyle = isHorror ? '#ef4444' : '#f59e0b';
     sbCtx.lineWidth = 6;
-    sbCtx.strokeRect(10, 10, 620, 340);
+    sbCtx.strokeRect(10, 10, 748, 428);
 
-    sbCtx.fillStyle = '#fbbf24';
-    sbCtx.font = 'bold 30px sans-serif';
-    sbCtx.fillText(`STARBRAKER VR · ROOM ${lines.roomCode}`, 30, 56);
+    sbCtx.textAlign = 'left';
+    sbCtx.fillStyle = isHorror ? '#fca5a5' : '#fbbf24';
+    sbCtx.font = 'bold 28px sans-serif';
+    sbCtx.fillText(
+      `STARBRAKER VR · ROOM ${lines.roomCode} · ${isHorror ? 'SHADOW HUNT' : 'TAG (JAPAN)'}`,
+      28,
+      48,
+    );
 
     sbCtx.fillStyle = '#a7f3d0';
-    sbCtx.font = 'bold 28px monospace';
-    sbCtx.fillText(`VR USER: ${lines.vrUsername}`, 30, 104);
+    sbCtx.font = 'bold 22px monospace';
+    sbCtx.fillText(lines.statusLine, 28, 84);
 
-    sbCtx.fillStyle = '#f5f5f4';
-    sbCtx.font = 'bold 34px sans-serif';
-    sbCtx.fillText('MODE: INFECTION TAG', 30, 158);
+    sbCtx.fillStyle = '#cbd5e1';
+    sbCtx.font = '18px monospace';
+    sbCtx.fillText(lines.metaLine, 28, 114);
 
-    sbCtx.fillStyle = '#f9a8d4';
-    sbCtx.font = 'bold 26px monospace';
-    sbCtx.fillText(lines.statusLine, 30, 206);
+    // Players in this room roster panel
+    sbCtx.fillStyle = isHorror ? 'rgba(69,10,10,0.55)' : 'rgba(15,23,42,0.6)';
+    sbCtx.fillRect(26, 132, 716, 250);
+    sbCtx.strokeStyle = 'rgba(255,255,255,0.14)';
+    sbCtx.lineWidth = 2;
+    sbCtx.strokeRect(26, 132, 716, 250);
 
-    sbCtx.fillStyle = '#e7e5e4';
-    sbCtx.font = '22px monospace';
-    sbCtx.fillText(lines.metaLine, 30, 254);
+    sbCtx.fillStyle = '#fde68a';
+    sbCtx.font = 'bold 18px sans-serif';
+    sbCtx.fillText('PLAYERS IN THIS ROOM:', 42, 160);
 
-    sbCtx.fillStyle = '#a8a29e';
-    sbCtx.font = '20px sans-serif';
-    sbCtx.fillText(lines.hintLine, 30, 310);
+    const list =
+      lines.playersList && lines.playersList.length > 0
+        ? lines.playersList
+        : [{ name: lines.vrUsername, isLava: false, isSelf: true, isAdmin: false }];
+
+    sbCtx.font = 'bold 20px monospace';
+    list.slice(0, 10).forEach((p, idx) => {
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const px = 42 + col * 355;
+      const py = 196 + row * 38;
+      const tag = p.isAdmin ? '[AdMiN] ' : '';
+      const status = p.isLava ? (isHorror ? ' [CAUGHT]' : ' [LAVA]') : '';
+      const selfTag = p.isSelf ? ' (YOU)' : '';
+      sbCtx.fillStyle = p.isLava ? '#fb923c' : p.isSelf ? '#6ee7b7' : '#f1f5f9';
+      sbCtx.fillText(`${idx + 1}. ${tag}${p.name}${selfTag}${status}`, px, py);
+    });
+
+    sbCtx.fillStyle = '#94a3b8';
+    sbCtx.font = '18px sans-serif';
+    sbCtx.fillText(lines.hintLine, 28, 418);
 
     sbTex.needsUpdate = true;
   };
 
   updateScoreboard({
+    mode: 'tag',
     vrUsername: 'QuestStar',
     roomCode: 'SAKURA',
-    statusLine: 'SURVIVORS 4/5 · 1:15',
-    metaLine: 'Hop down the ramp to enter the valley!',
-    hintLine: 'Left Menu (Y) = Game Menu · R-Stick = Turn',
+    statusLine: 'STARS ONLINE 1/10 · IN GAME 1 · 2:00',
+    metaLine: 'SURVIVORS 9/10 · AI Fill Max 10',
+    hintLine: 'Left Menu (Y) = Menu · Right A = Flashlight · Left X = Spawn',
+    playersList: [{ name: 'QuestStar', isLava: false, isSelf: true }],
   });
 
-  // Update animated stream shimmer & floating fireflies
-  const updateWorldEffects = (time: number) => {
+  const updateWorldEffects = (time: number, dt: number) => {
     textures.water.offset.y = -time * 0.25;
     const pos = moteGeo.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < moteCount; i++) {
       pos.setY(i, moteBaseY[i] + Math.sin(time * 1.4 + i) * 0.35);
     }
     pos.needsUpdate = true;
+
+    // Gentle drifting sakura petals
+    const pPos = petalGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < petalCount; i++) {
+      let y = pPos.getY(i) - dt * (0.75 + (i % 4) * 0.2);
+      const x = pPos.getX(i) + Math.sin(time * 0.9 + i) * dt * 0.35;
+      if (y < 0.6) y = 18.0;
+      pPos.setXY(i, x, y);
+    }
+    pPos.needsUpdate = true;
+
+    // Animate hidden collectibles & interactive buttons
+    miniShirtShowcase.rotation.y = time * 1.1;
+    miniShirtShowcase.position.y = hubDeckY + 1.82 + Math.sin(time * 2.2) * 0.08;
+    miniAdminShowcase.rotation.y = time * 1.25;
+    miniAdminShowcase.position.y = hubDeckY + 1.72 + Math.sin(time * 2.4 + 1.0) * 0.06;
+
+    for (const btn of buttons) {
+      btn.cooldown = Math.max(0, btn.cooldown - dt);
+      btn.pressAnim = Math.max(0, btn.pressAnim - dt * 3.8);
+      btn.capMesh.position.y = btn.baseY - btn.pressAnim * 0.075;
+    }
+
+    if (activeMode === 'shadow_hunt') {
+      for (const sc of sconceLights) {
+        const flicker =
+          0.78 +
+          Math.sin(time * 7.2 + sc.phase) * 0.14 +
+          (Math.sin(time * 23.0 + sc.phase * 3.1) > 0.88 ? -0.35 : 0);
+        sc.light.intensity = Math.max(0.18, sc.base * flicker);
+      }
+    }
   };
 
-  // Fast Sphere vs World Collision Resolution
+  const activeGroundHeightAt = (x: number, z: number): number =>
+    activeMode === 'shadow_hunt' ? 0 : groundHeightAt(x, z);
+
+  const activeGroundNormalAt = (x: number, z: number, out: THREE.Vector3): THREE.Vector3 => {
+    if (activeMode === 'shadow_hunt') {
+      return out.set(0, 1, 0);
+    }
+    return groundNormalAt(x, z, out);
+  };
+
   const resolveSphere = (
     center: THREE.Vector3,
     radius: number,
@@ -925,30 +1853,32 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
     let bestBoost = 1.0;
     let deepest = 0;
 
-    // 1. Heightfield terrain (including shallow crystal stream)
-    const gh = groundHeightAt(center.x, center.z);
+    const gh = activeGroundHeightAt(center.x, center.z);
     if (center.y - radius < gh) {
       const pen = gh - (center.y - radius);
-      groundNormalAt(center.x, center.z, _nTmpA);
+      activeGroundNormalAt(center.x, center.z, _nTmpA);
       center.addScaledVector(_nTmpA, pen);
       if (pen >= deepest) {
         deepest = pen;
         outNormal.copy(_nTmpA);
         outContactPoint.set(center.x, gh, center.z);
-        const streamCenterX = -4.2 + Math.sin(center.z * 0.045) * 6.2;
-        const inStream =
-          Math.hypot(center.x, center.z) < 60 &&
-          center.z < 46 &&
-          Math.abs(center.x - streamCenterX) < 2.8;
-        bestSurface = inStream ? 'water' : Math.hypot(center.x, center.z) > 60 ? 'stone' : 'grass';
+        if (activeMode === 'shadow_hunt') {
+          bestSurface = 'stone';
+        } else {
+          const streamCenterX = -4.2 + Math.sin(center.z * 0.045) * 6.2;
+          const inStream =
+            Math.hypot(center.x, center.z) < 60 &&
+            center.z < 46 &&
+            Math.abs(center.x - streamCenterX) < 2.8;
+          bestSurface = inStream ? 'water' : Math.hypot(center.x, center.z) > 60 ? 'stone' : 'grass';
+        }
         bestBoost = 1.0;
       }
       anyHit = true;
     }
 
-    // 2. Box, Cylinder & Sphere Colliders
-    for (let i = 0; i < colliders.length; i++) {
-      const col = colliders[i];
+    for (let i = 0; i < activeColliders.length; i++) {
+      const col = activeColliders[i];
       if (col.kind === 'box') {
         _localP.copy(center).sub(col.center).applyQuaternion(col.invQuaternion);
         _clamped.set(
@@ -1090,13 +2020,18 @@ export function buildCanopyWorld(scene: THREE.Scene, textures: TextureBundle): C
   };
 
   return {
-    colliders,
+    colliders: activeColliders,
     aiPerches,
     startSpawnPos,
-    groundHeightAt,
-    groundNormalAt,
+    getSpawnPos,
+    getBoundsRadius,
+    isInHidingRoom,
+    buttons,
+    groundHeightAt: activeGroundHeightAt,
+    groundNormalAt: activeGroundNormalAt,
     resolveSphere,
     raycastAimSurface,
+    setModeTheme,
     updateWorldEffects,
     updateScoreboard,
     dispose,

@@ -43,17 +43,18 @@ export class VoiceChatManager {
   private peers = new Map<string, PeerEntry>();
   private selfId: string | null = null;
   private sendSignal: (targetId: string, signal: VoiceSignalPayload) => void;
-  private onVoiceStateChange: (micEnabled: boolean, speaking: boolean) => void;
+  private onVoiceStateChange: (micEnabled: boolean, speaking: boolean, loudness: number) => void;
 
   public micState: VoiceMicState = 'off';
   public lastError: string | null = null;
+  public localLoudness = 0;
   private speaking = false;
   private speakerMuted = false;
   private disposed = false;
 
   constructor(
     sendSignal: (targetId: string, signal: VoiceSignalPayload) => void,
-    onVoiceStateChange: (micEnabled: boolean, speaking: boolean) => void,
+    onVoiceStateChange: (micEnabled: boolean, speaking: boolean, loudness: number) => void,
   ) {
     this.sendSignal = sendSignal;
     this.onVoiceStateChange = onVoiceStateChange;
@@ -91,7 +92,7 @@ export class VoiceChatManager {
     if (this.disposed || typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       this.lastError = 'Microphone unavailable in this browser';
       this.micState = 'denied';
-      this.onVoiceStateChange(false, false);
+      this.onVoiceStateChange(false, false, 0);
       return false;
     }
 
@@ -104,7 +105,7 @@ export class VoiceChatManager {
       });
       this.micState = 'active';
       this.lastError = null;
-      this.onVoiceStateChange(true, this.speaking);
+      this.onVoiceStateChange(true, this.speaking, this.localLoudness);
       return true;
     }
 
@@ -142,12 +143,12 @@ export class VoiceChatManager {
         }
       }
 
-      this.onVoiceStateChange(true, false);
+      this.onVoiceStateChange(true, false, 0);
       return true;
     } catch {
       this.micState = 'denied';
       this.lastError = 'Mic permission blocked — allow microphone access to talk';
-      this.onVoiceStateChange(false, false);
+      this.onVoiceStateChange(false, false, 0);
       return false;
     }
   }
@@ -173,10 +174,13 @@ export class VoiceChatManager {
       t.enabled = !muted;
     });
     this.micState = muted ? 'muted' : 'active';
-    if (muted && this.speaking) {
-      this.speaking = false;
+    if (muted) {
+      this.localLoudness = 0;
+      if (this.speaking) {
+        this.speaking = false;
+      }
     }
-    this.onVoiceStateChange(!muted, this.speaking);
+    this.onVoiceStateChange(!muted, this.speaking, this.localLoudness);
   }
 
   private async attachLocalTrackToPeer(
@@ -254,7 +258,7 @@ export class VoiceChatManager {
     };
 
     pc.onnegotiationneeded = async () => {
-      if (this.isPolite(peerId)) return; // Impolite side initiates initial offer cleanly
+      if (this.isPolite(peerId)) return;
       try {
         entry.makingOffer = true;
         await pc.setLocalDescription();
@@ -275,7 +279,6 @@ export class VoiceChatManager {
 
     this.peers.set(peerId, entry);
 
-    // Trigger offer from impolite peer right away
     if (!this.isPolite(peerId)) {
       void (async () => {
         try {
@@ -300,7 +303,6 @@ export class VoiceChatManager {
     this.ensureAudioContext();
     entry.remoteStream = stream;
 
-    // Chrome/Quest WebRTC requires an HTMLAudioElement sink (muted so Web Audio handles spatial output without double audio)
     if (!entry.audioEl && typeof document !== 'undefined') {
       const el = document.createElement('audio');
       el.autoplay = true;
@@ -345,7 +347,6 @@ export class VoiceChatManager {
       entry.panner = panner;
       entry.gainNode = gain;
     } catch {
-      // Fallback: unmute HTML audio element if Web Audio source fails
       if (entry.audioEl) {
         entry.audioEl.muted = this.speakerMuted;
       }
@@ -396,7 +397,6 @@ export class VoiceChatManager {
   ): Map<string, boolean> {
     const speakingMap = new Map<string, boolean>();
 
-    // Update Web Audio Listener orientation & position
     if (this.ctx && this.ctx.state === 'running') {
       const listener = this.ctx.listener;
       _fwd.set(0, 0, -1).applyQuaternion(listenerQuat).normalize();
@@ -416,7 +416,7 @@ export class VoiceChatManager {
       }
     }
 
-    // Measure local mic speaking state
+    // Measure continuous local mic loudness + speaking state
     if (this.micState === 'active' && this.localAnalyser && this.localFreqBuf) {
       this.localAnalyser.getByteTimeDomainData(this.localFreqBuf);
       let sum = 0;
@@ -425,17 +425,25 @@ export class VoiceChatManager {
         sum += v * v;
       }
       const rms = Math.sqrt(sum / this.localFreqBuf.length);
-      const nowSpeaking = rms > 0.025;
+      const instant = Math.min(1, rms * 6.5);
+      this.localLoudness =
+        instant > this.localLoudness
+          ? this.localLoudness * 0.35 + instant * 0.65
+          : this.localLoudness * 0.86 + instant * 0.14;
+
+      const nowSpeaking = rms > 0.022;
       if (nowSpeaking !== this.speaking) {
         this.speaking = nowSpeaking;
-        this.onVoiceStateChange(true, nowSpeaking);
+        this.onVoiceStateChange(true, nowSpeaking, this.localLoudness);
       }
-    } else if (this.speaking) {
-      this.speaking = false;
-      this.onVoiceStateChange(this.micState === 'active', false);
+    } else {
+      this.localLoudness *= 0.82;
+      if (this.speaking) {
+        this.speaking = false;
+        this.onVoiceStateChange(this.micState === 'active', false, 0);
+      }
     }
 
-    // Update each peer's 3D spatial panner and detect remote speaking
     for (const entry of this.peers.values()) {
       const pos = getRemotePos(entry.peerId);
       if (pos && entry.panner && this.ctx) {
