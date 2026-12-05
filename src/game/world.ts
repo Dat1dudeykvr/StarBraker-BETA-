@@ -1571,12 +1571,15 @@ export function buildCanopyWorld(
       addHallBox(blockW, 4.6, wallT, cx, 2.3, cz + hd - wallT * 0.5);
     }
 
-    // Interior Hiding Cover: Steel Locker Row, Stacked Crates & Dark Support Pillars
+    // Interior Hiding Cover: Steel Locker Rows, Stacked Crates, Partitions & Dark Support Pillars
     addHallBox(4.8, 2.8, 1.4, cx - 6.5, 1.4, cz - 10.2, lockerMat, 'stone');
     addHallBox(4.8, 2.8, 1.4, cx + 6.5, 1.4, cz + 10.2, lockerMat, 'stone');
     addHallBox(2.4, 1.8, 2.4, cx - 7.5, 0.9, cz + 8.5, crateMat, 'wood');
     addHallBox(1.8, 1.5, 1.8, cx - 7.3, 2.55, cz + 8.5, crateMat, 'wood');
     addHallBox(2.2, 1.9, 2.2, cx + 7.2, 0.95, cz - 8.5, crateMat, 'wood');
+    // Extra hiding partitions
+    addHallBox(5.2, 2.2, 0.8, cx - 1.5, 1.1, cz + 3.5, crateMat, 'wood');
+    addHallBox(0.8, 2.2, 5.2, cx + 3.5, 1.1, cz - 1.5, lockerMat, 'stone');
     addHallBox(1.5, 4.6, 1.5, cx - 4.2, 2.3, cz - 2.5, hallTrimMat, 'stone');
     addHallBox(1.5, 4.6, 1.5, cx + 4.2, 2.3, cz + 2.5, hallTrimMat, 'stone');
 
@@ -1812,11 +1815,11 @@ export function buildCanopyWorld(
       skyMat.needsUpdate = true;
 
       if (isHorror) {
-        scene.background = new THREE.Color(0x010103);
-        scene.fog = new THREE.FogExp2(0x020105, 0.044);
-        lighting.hemiLight.color.setHex(0x111420);
-        lighting.hemiLight.groundColor.setHex(0x040306);
-        lighting.hemiLight.intensity = 0.18;
+        scene.background = new THREE.Color(0x000000);
+        scene.fog = new THREE.FogExp2(0x000000, 0.065);
+        lighting.hemiLight.color.setHex(0x080a12);
+        lighting.hemiLight.groundColor.setHex(0x020103);
+        lighting.hemiLight.intensity = 0.03;
         lighting.sunLight.intensity = 0.0;
         lighting.rimLight.intensity = 0.0;
       } else {

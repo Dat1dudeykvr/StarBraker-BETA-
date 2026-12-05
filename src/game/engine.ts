@@ -226,6 +226,16 @@ export class CanopyGameEngine {
         if (GORILLA_COLORS.some((c) => c.hex === savedCol)) {
           this.playerColorHex = savedCol;
         }
+        const savedAdmin = window.localStorage.getItem('starbraker_admin_token');
+        if (savedAdmin) {
+          this.adminToken = savedAdmin;
+          this.isAdmin = true;
+        }
+        const savedBeta = window.localStorage.getItem('starbraker_beta_token');
+        if (savedBeta) {
+          this.betaToken = savedBeta;
+          this.isBetaUnlocked = true;
+        }
       } catch {
         // Ignore storage errors
       }
@@ -275,6 +285,9 @@ export class CanopyGameEngine {
       this.adminToken = data.token;
       this.isAdmin = true;
       this.adminClaimed = true;
+      try {
+        window.localStorage.setItem('starbraker_admin_token', data.token);
+      } catch {}
       this.multiplayer?.sendAdminAuth(data.token);
       this.setBanner('AdMiN Unlocked! Press the black-and-white AdMiN button in Start Hub!');
       this.emitHud();
@@ -319,6 +332,9 @@ export class CanopyGameEngine {
       this.isBetaUnlocked = true;
       this.betaClaimed = true;
       this.playerBetaBadge = true;
+      try {
+        window.localStorage.setItem('starbraker_beta_token', data.token);
+      } catch {}
       setGorillaCosmetics(this.playerGorilla, this.playerShirt, this.playerBadge, this.playerBetaBadge);
       this.multiplayer?.sendBetaAuth(data.token);
       this.multiplayer?.sendCosmetics(this.playerShirt, this.playerBadge, this.playerBetaBadge);
@@ -852,7 +868,7 @@ export class CanopyGameEngine {
 
   private startRound(mode: GameMode) {
     this.tagsCount = 0;
-    this.roundTimeLeft = mode === 'shadow_hunt' ? 0 : 120;
+    this.roundTimeLeft = mode === 'shadow_hunt' ? 180 : 120;
     this.roundStatus = 'active';
     this.roundWinners = [];
     this.roundResetDelay = 0;
@@ -1437,8 +1453,21 @@ export class CanopyGameEngine {
           this.stepTagMode(dt);
         }
       } else {
-        // Offline Solo Shadow Hunt Horror Mode (no timer!)
+        // Offline Solo Shadow Hunt Horror Mode (3 min timer + Jump Scare!)
         if (this.isVrActive) {
+          if (this.roundStatus === 'active') {
+            this.roundTimeLeft = Math.max(0, this.roundTimeLeft - dt);
+            if (this.roundTimeLeft <= 0) {
+              this.roundStatus = 'survivors_win';
+              this.roundWinners = [this.vrUsername];
+              this.wristWinnerNames = [this.vrUsername];
+              this.wristWinnerTimer = 6.5;
+              this.roundResetDelay = 5.0;
+              soundEngine.playVictory();
+              this.setBanner('Survived the 3:00 Shadow Hunt timer!');
+            }
+          }
+
           const { caughtPlayerNow } = this.bots.updateSoloMonster(
             dt,
             this.world,
@@ -1452,10 +1481,10 @@ export class CanopyGameEngine {
             this.playerIsLava = true;
             setGorillaAppearance(this.playerGorilla, this.playerColorHex, true);
             soundEngine.playMonsterRoar();
-            this.spawnImpactPulse(this.locomotion.bodyPos, _up, 0xdc2626, 2.6);
+            this.spawnImpactPulse(this.locomotion.bodyPos, _up, 0xdc2626, 3.2);
             this.roundStatus = 'lava_win';
-            this.roundResetDelay = 4.0;
-            this.setBanner('The Shadow Stalker caught you!');
+            this.roundResetDelay = 4.5;
+            this.setBanner('JUMP SCARE! THE SHADOW STALKER CAUGHT YOU!');
           }
           this.stepShadowHuntSoloReset(dt);
         }

@@ -913,9 +913,9 @@ export class BotManager {
     const gh = world.groundHeightAt(this.monsterPos.x, this.monsterPos.z);
     const canPush = this.monsterGrounded || this.monsterPos.y - 0.56 <= gh + 0.25;
 
-    // Shadow Stalker hunts at normal 1.0x player speed
-    const refPlayerSpd = Math.max(6.5, Math.min(9.6, playerSpeed));
-    const chaseSpeed = this.monsterAlerted ? refPlayerSpd : 4.4;
+    // Shadow Stalker hunts at player speed + 0.15 (10x AI level simulation)
+    const refPlayerSpd = Math.max(6.5, Math.min(10.5, playerSpeed));
+    const chaseSpeed = this.monsterAlerted ? refPlayerSpd + 0.15 : 5.25;
 
     if (canPush && this.monsterHopTimer <= 0) {
       this.monsterVel.x = _fwd.x * chaseSpeed;

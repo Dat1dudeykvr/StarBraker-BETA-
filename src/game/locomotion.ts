@@ -71,7 +71,7 @@ const VR_SHOULDER_DROP = 0.22;
 const VR_JUMP_MULTIPLIER = 1.08;
 const VR_MAX_LAUNCH_SPEED = 14.8;
 const TORSO_BELOW_EYE = 0.44;
-const TORSO_BEHIND_EYE = 0.13;
+const TORSO_BEHIND_EYE = 0.24;
 
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();

@@ -491,6 +491,7 @@ export function createGorillaRig(
     const watchBody = new THREE.Mesh(new THREE.BoxGeometry(0.122, 0.078, 0.03), bezelMat);
     watchBody.position.set(0, -0.49, 0.078);
     watchBody.rotation.x = -0.38;
+    watchBody.rotation.y = Math.PI;
     leftArm.elbowPivot.add(watchBody);
 
     const screenMat = new THREE.MeshBasicMaterial({ map: watchTex });

@@ -97,6 +97,7 @@ interface StoredAdminHash {
 
 const PORT = Number(process.env.PORT || 3000);
 const ROUND_DURATION_MS = 120_000; // 2 minutes for Tag
+const SHADOW_HUNT_ROUND_DURATION_MS = 180_000; // 3 minutes for Shadow Hunt
 const ROUND_RESET_DELAY_MS = 5_000;
 const TICK_MS = 50; // 20 Hz server tick
 const MAX_TAG_PLAYERS = 10;
@@ -942,7 +943,8 @@ function distSq(a: Vec3, b: Vec3): number {
 function startModeRound(room: GameRoom, mode: GameMode, now: number) {
   room.mode = mode;
   room.roundStatus = 'active';
-  room.roundEndsAt = mode === 'tag' ? now + ROUND_DURATION_MS : 0;
+  room.roundEndsAt =
+    mode === 'tag' ? now + ROUND_DURATION_MS : now + SHADOW_HUNT_ROUND_DURATION_MS;
   room.roundResetAt = 0;
   room.roundWinners = [];
   room.monster = createInitialMonster();
@@ -1838,9 +1840,9 @@ async function main() {
           let moveSpeed = 4.4;
           const targetPlayer = m.targetId ? room.players.get(m.targetId) : null;
           if (m.alerted && targetPlayer && !targetPlayer.isLava) {
-            // Predict corridor exit / movement direction to cut off fleeing players
-            const predX = targetPlayer.pos.x + targetPlayer.vel.x * 0.55;
-            const predZ = targetPlayer.pos.z + targetPlayer.vel.z * 0.55;
+            // Predict corridor exit / movement direction to cut off fleeing players (10x AI / +0.15 faster)
+            const predX = targetPlayer.pos.x + targetPlayer.vel.x * 0.72;
+            const predZ = targetPlayer.pos.z + targetPlayer.vel.z * 0.72;
             const predictedGoal = !segmentBlockedByShadowWall(
               targetPlayer.pos.x,
               targetPlayer.pos.z,
@@ -1851,8 +1853,7 @@ async function main() {
               ? { x: predX, y: targetPlayer.pos.y, z: predZ }
               : targetPlayer.pos;
             goalPos = nextHallwayStep(m.pos, predictedGoal);
-            // Normal 1.0x speed
-            moveSpeed = Math.max(6.5, Math.min(9.6, Math.max(6.8, targetPlayer.speed || 0)));
+            moveSpeed = Math.max(6.8, Math.min(11.0, Math.max(7.0, targetPlayer.speed || 6.2) + 0.15));
           } else {
             // Check hottest learned hiding room first before random hallway patrol!
             let hotRoomIdx = -1;
@@ -1922,10 +1923,15 @@ async function main() {
             }
           }
 
-          const survivors = players.filter((p) => !p.isLava).length;
+          const survivingHumans = players.filter((p) => !p.isLava);
+          const survivors = survivingHumans.length;
           if (survivors === 0) {
             room.roundStatus = 'lava_win';
             room.roundWinners = [];
+            room.roundResetAt = now + ROUND_RESET_DELAY_MS;
+          } else if (now >= room.roundEndsAt) {
+            room.roundStatus = 'survivors_win';
+            room.roundWinners = survivingHumans.map((p) => p.name);
             room.roundResetAt = now + ROUND_RESET_DELAY_MS;
           }
         } else if (now >= room.roundResetAt) {
