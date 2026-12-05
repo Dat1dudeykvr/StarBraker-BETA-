@@ -29,6 +29,10 @@ interface RemoteStarAvatar {
   targetPos: THREE.Vector3;
   currentYaw: number;
   targetYaw: number;
+  currentPitch: number;
+  targetPitch: number;
+  currentRoll: number;
+  targetRoll: number;
   currentLeftHand: THREE.Vector3;
   targetLeftHand: THREE.Vector3;
   currentRightHand: THREE.Vector3;
@@ -121,6 +125,10 @@ export class RemotePlayerManager {
         targetPos: new THREE.Vector3(snapshot.pos.x, snapshot.pos.y, snapshot.pos.z),
         currentYaw: snapshot.yaw,
         targetYaw: snapshot.yaw,
+        currentPitch: snapshot.headPitch ?? 0,
+        targetPitch: snapshot.headPitch ?? 0,
+        currentRoll: snapshot.headRoll ?? 0,
+        targetRoll: snapshot.headRoll ?? 0,
         currentLeftHand: new THREE.Vector3(
           snapshot.leftHand.x,
           snapshot.leftHand.y,
@@ -185,6 +193,8 @@ export class RemotePlayerManager {
     avatar.betaBadge = nextBetaBadge;
     avatar.targetPos.set(snapshot.pos.x, snapshot.pos.y, snapshot.pos.z);
     avatar.targetYaw = snapshot.yaw;
+    avatar.targetPitch = snapshot.headPitch ?? 0;
+    avatar.targetRoll = snapshot.headRoll ?? 0;
     avatar.targetLeftHand.set(snapshot.leftHand.x, snapshot.leftHand.y, snapshot.leftHand.z);
     avatar.targetRightHand.set(snapshot.rightHand.x, snapshot.rightHand.y, snapshot.rightHand.z);
     if (snapshot.rightHandDir) {
@@ -283,6 +293,9 @@ export class RemotePlayerManager {
       while (diff < -Math.PI) diff += Math.PI * 2;
       avatar.currentYaw += diff * alpha;
 
+      avatar.currentPitch += (avatar.targetPitch - avatar.currentPitch) * alpha;
+      avatar.currentRoll += (avatar.targetRoll - avatar.currentRoll) * alpha;
+
       avatar.currentLeftHand.lerp(avatar.targetLeftHand, alpha);
       avatar.currentRightHand.lerp(avatar.targetRightHand, alpha);
       avatar.currentRightDir.lerp(avatar.targetRightDir, alpha);
@@ -290,8 +303,15 @@ export class RemotePlayerManager {
         avatar.currentRightDir.normalize();
       }
 
+      const torsoLeanX = THREE.MathUtils.clamp(avatar.currentPitch * 0.12, -0.14, 0.12);
       avatar.rig.root.position.copy(avatar.currentPos);
       avatar.rig.root.rotation.set(0, avatar.currentYaw, 0);
+      avatar.rig.bodyPivot.rotation.x = torsoLeanX;
+      avatar.rig.headGroup.rotation.set(
+        avatar.currentPitch - torsoLeanX,
+        0,
+        avatar.currentRoll,
+      );
       poseGorillaArmToWorldTarget(avatar.rig, 'left', avatar.currentLeftHand);
       poseGorillaArmToWorldTarget(avatar.rig, 'right', avatar.currentRightHand);
       poseGorillaFlashlight(

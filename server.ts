@@ -22,6 +22,8 @@ interface ServerPlayer {
   colorHex: number;
   pos: Vec3;
   yaw: number;
+  headPitch: number;
+  headRoll: number;
   leftHand: Vec3;
   rightHand: Vec3;
   rightHandDir: Vec3;
@@ -562,15 +564,20 @@ function sakuraGroundHeight(x: number, z: number): number {
   const startDist = Math.hypot(x, z - 56.5);
   const startHill =
     startDist < 14.0 ? 4.4 * Math.pow(Math.cos((startDist / 14.0) * (Math.PI * 0.5)), 1.3) : 0;
-  const pitDist = Math.hypot(x / 1.15, z - 66.2);
+  const pitDist = Math.hypot(x / 1.25, z - 66.0);
   const secretPitDip =
-    pitDist < 3.6 ? -2.2 * Math.cos((pitDist / 3.6) * (Math.PI * 0.5)) : 0;
+    pitDist < 2.2
+      ? -2.2
+      : pitDist < 5.0
+        ? -2.2 * (0.5 + 0.5 * Math.cos(((pitDist - 2.2) / 2.8) * Math.PI))
+        : 0;
   const undulation =
     Math.sin(x * 0.05) * Math.cos(z * 0.05) * 0.52 +
     Math.sin(x * 0.12 + 1.1) * Math.sin(z * 0.11) * 0.2;
+  const rimEffectiveR = z > 52.0 && Math.abs(x) < 11.0 ? Math.max(0, r - 6.5) : r;
   let rim = 0;
-  if (r > 60.0) {
-    const t = Math.min(1, (r - 60.0) / 28);
+  if (rimEffectiveR > 60.0) {
+    const t = Math.min(1, (rimEffectiveR - 60.0) / 28);
     const smooth = t * t * (3 - 2 * t);
     rim = smooth * 18.0 + Math.sin(Math.atan2(z, x) * 6) * smooth * 2.2;
   }
@@ -886,6 +893,8 @@ function serializePlayer(p: ServerPlayer) {
     colorHex: p.colorHex,
     pos: p.pos,
     yaw: p.yaw,
+    headPitch: p.headPitch,
+    headRoll: p.headRoll,
     leftHand: p.leftHand,
     rightHand: p.rightHand,
     rightHandDir: p.rightHandDir,
@@ -1184,6 +1193,8 @@ async function main() {
             colorHex,
             pos: spawnPos,
             yaw: 0,
+            headPitch: 0,
+            headRoll: 0,
             leftHand: { x: spawnPos.x - 0.36, y: spawnPos.y - 0.26, z: spawnPos.z - 0.48 },
             rightHand: { x: spawnPos.x + 0.36, y: spawnPos.y - 0.26, z: spawnPos.z - 0.48 },
             rightHandDir: { x: 0, y: 0, z: -1 },
@@ -1295,6 +1306,12 @@ async function main() {
         player.pos = nextPos;
         if (typeof msg.yaw === 'number' && Number.isFinite(msg.yaw)) {
           player.yaw = msg.yaw;
+        }
+        if (typeof msg.headPitch === 'number' && Number.isFinite(msg.headPitch)) {
+          player.headPitch = Math.max(-1.45, Math.min(1.45, msg.headPitch));
+        }
+        if (typeof msg.headRoll === 'number' && Number.isFinite(msg.headRoll)) {
+          player.headRoll = Math.max(-0.95, Math.min(0.95, msg.headRoll));
         }
         player.leftHand = clampHandRelativeToBody(msg.leftHand, nextPos, {
           x: -0.36,

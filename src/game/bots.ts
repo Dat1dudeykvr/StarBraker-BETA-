@@ -613,7 +613,7 @@ export class BotManager {
     for (const elbow of [this.monsterRig.leftElbowPivot, this.monsterRig.rightElbowPivot]) {
       for (let c = -1; c <= 1; c++) {
         const claw = new THREE.Mesh(clawGeo, clawMat);
-        claw.position.set(c * 0.046, -0.61, -0.075);
+        claw.position.set(c * 0.046, -0.79, -0.075);
         claw.rotation.x = 2.65;
         elbow.add(claw);
       }

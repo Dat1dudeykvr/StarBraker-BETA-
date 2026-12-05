@@ -421,43 +421,43 @@ export function createGorillaRig(
     shoulderCap.castShadow = true;
     shoulderPivot.add(shoulderCap);
 
-    const upperArm = new THREE.Mesh(new THREE.CylinderGeometry(0.106, 0.088, 0.44, 8), furMat);
-    upperArm.position.set(0, -0.22, 0);
+    const upperArm = new THREE.Mesh(new THREE.CylinderGeometry(0.106, 0.088, 0.62, 8), furMat);
+    upperArm.position.set(0, -0.31, 0);
     upperArm.castShadow = true;
     shoulderPivot.add(upperArm);
 
     const elbowPivot = new THREE.Group();
-    elbowPivot.position.set(0, -0.44, 0);
+    elbowPivot.position.set(0, -0.62, 0);
     shoulderPivot.add(elbowPivot);
 
     const elbowJoint = new THREE.Mesh(new THREE.DodecahedronGeometry(0.085, 0), furAccentMat);
     elbowPivot.add(elbowJoint);
 
-    const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.098, 0.076, 0.44, 8), furMat);
-    forearm.position.set(0, -0.22, 0);
+    const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.098, 0.076, 0.60, 8), furMat);
+    forearm.position.set(0, -0.30, 0);
     forearm.castShadow = true;
     elbowPivot.add(forearm);
 
     const wristCuff = new THREE.Mesh(new THREE.CylinderGeometry(0.078, 0.074, 0.045, 8), skinMat);
-    wristCuff.position.set(0, -0.41, 0);
+    wristCuff.position.set(0, -0.57, 0);
     elbowPivot.add(wristCuff);
 
     const handMesh = new THREE.Mesh(new THREE.BoxGeometry(0.145, 0.125, 0.155), handMat);
-    handMesh.position.set(0, -0.46, -0.02);
+    handMesh.position.set(0, -0.64, -0.02);
     handMesh.castShadow = true;
     elbowPivot.add(handMesh);
 
     const fingerGeo = new THREE.BoxGeometry(0.032, 0.108, 0.036);
     for (let f = -1; f <= 1; f++) {
       const finger = new THREE.Mesh(fingerGeo, skinMat);
-      finger.position.set(f * 0.045, -0.535, -0.046);
+      finger.position.set(f * 0.045, -0.715, -0.046);
       finger.rotation.x = 0.28;
       finger.castShadow = true;
       elbowPivot.add(finger);
     }
 
     const thumb = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.088, 0.036), skinMat);
-    thumb.position.set(-side * 0.088, -0.47, -0.05);
+    thumb.position.set(-side * 0.088, -0.65, -0.05);
     thumb.rotation.z = side * 0.65;
     elbowPivot.add(thumb);
 
@@ -489,7 +489,7 @@ export function createGorillaRig(
       metalness: 0.72,
     });
     const watchBody = new THREE.Mesh(new THREE.BoxGeometry(0.122, 0.078, 0.03), bezelMat);
-    watchBody.position.set(0, -0.34, 0.078);
+    watchBody.position.set(0, -0.49, 0.078);
     watchBody.rotation.x = -0.38;
     leftArm.elbowPivot.add(watchBody);
 
@@ -862,9 +862,9 @@ export function poseGorillaArmToWorldTarget(
   const elbow = side === 'left' ? rig.leftElbowPivot : rig.rightElbowPivot;
   const sideSign = side === 'left' ? -1 : 1;
 
-  // Segment lengths matching buildArm geometry (upperArm = 0.44m, elbow-to-hand-center = 0.46m)
-  const L1 = 0.44;
-  const L2 = 0.46;
+  // Segment lengths matching buildArm geometry (upperArm = 0.62m, elbow-to-hand-center = 0.64m)
+  const L1 = 0.62;
+  const L2 = 0.64;
 
   rig.root.updateMatrixWorld(true);
   shoulder.getWorldPosition(_shoulderWorld);

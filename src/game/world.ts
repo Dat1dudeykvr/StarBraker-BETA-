@@ -82,20 +82,25 @@ export function groundHeightAt(x: number, z: number): number {
   const startHill =
     startDist < 14.0 ? 4.4 * Math.pow(Math.cos((startDist / 14.0) * (Math.PI * 0.5)), 1.3) : 0;
 
-  // Secret hidden ground pit tucked right behind the back of the stump (x = 0, z = 66.2)
-  const pitDist = Math.hypot(x / 1.15, z - 66.2);
+  // Secret hidden ground pit tucked right behind the back of the stump (x = 0, z = 66.0)
+  const pitDist = Math.hypot(x / 1.25, z - 66.0);
   const secretPitDip =
-    pitDist < 3.6 ? -2.2 * Math.cos((pitDist / 3.6) * (Math.PI * 0.5)) : 0;
+    pitDist < 2.2
+      ? -2.2
+      : pitDist < 5.0
+        ? -2.2 * (0.5 + 0.5 * Math.cos(((pitDist - 2.2) / 2.8) * Math.PI))
+        : 0;
 
   // Gentle rolling clearing mounds across the 2x arena
   const undulation =
     Math.sin(x * 0.05) * Math.cos(z * 0.05) * 0.52 +
     Math.sin(x * 0.12 + 1.1) * Math.sin(z * 0.11) * 0.2;
 
-  // Expanded canyon rim starting at r = 60m -> 90m
+  // Expanded canyon rim starting at r = 60m -> 90m (with alcove carve-out behind the stump for secret pit)
+  const rimEffectiveR = z > 52.0 && Math.abs(x) < 11.0 ? Math.max(0, r - 6.5) : r;
   let rim = 0;
-  if (r > 60.0) {
-    const t = Math.min(1, (r - 60.0) / 28);
+  if (rimEffectiveR > 60.0) {
+    const t = Math.min(1, (rimEffectiveR - 60.0) / 28);
     const smooth = t * t * (3 - 2 * t);
     rim = smooth * 18.0 + Math.sin(Math.atan2(z, x) * 6) * smooth * 2.2;
   }
@@ -407,7 +412,7 @@ export function buildCanopyWorld(
 
   // 1. 2x Expanded Sunset Meadow & Canyon Valley Terrain (360 x 360m)
   const terrainSize = 360;
-  const terrainSegs = 128;
+  const terrainSegs = 180;
   const terrainGeo = track(
     new THREE.PlaneGeometry(terrainSize, terrainSize, terrainSegs, terrainSegs),
   );
@@ -869,9 +874,16 @@ export function buildCanopyWorld(
   const mirrorMat = track(
     new THREE.MeshBasicMaterial({
       color: 0xffffff,
+      toneMapped: true,
     }),
   );
-  const mirrorMesh = new THREE.Mesh(track(new THREE.PlaneGeometry(3.35, 2.75)), mirrorMat);
+  const mirrorGeo = track(new THREE.PlaneGeometry(3.35, 2.75));
+  const mirrorUvAttr = mirrorGeo.attributes.uv;
+  for (let i = 0; i < mirrorUvAttr.count; i++) {
+    mirrorUvAttr.setX(i, 1 - mirrorUvAttr.getX(i));
+  }
+  mirrorUvAttr.needsUpdate = true;
+  const mirrorMesh = new THREE.Mesh(mirrorGeo, mirrorMat);
   mirrorMesh.position.set(mirrorX - 0.01, mirrorY, mirrorZ);
   mirrorMesh.rotation.y = -Math.PI / 2; // Faces inward (-X) toward spawn
   sakuraGroup.add(mirrorMesh);
@@ -887,18 +899,18 @@ export function buildCanopyWorld(
   mirrorSign.rotation.y = -Math.PI / 2;
   sakuraGroup.add(mirrorSign);
 
-  // Secret Hidden Ground Hole BEHIND the Back of the Stump (x = 0, z = 66.2, down in the ground!)
-  const pitZ = 66.2;
-  const pitGroundY = groundHeightAt(hubX, pitZ); // ~1.65m recessed ground pocket behind stump
+  // Secret Hidden Ground Hole BEHIND the Back of the Stump (x = 0, z = 66.0, open crater in the ground!)
+  const pitZ = 66.0;
+  const pitGroundY = groundHeightAt(hubX, pitZ); // ~-0.6m open recessed pit behind the stump
   addBox(4.8, 0.35, 4.6, new THREE.Vector3(hubX, pitGroundY - 0.05, pitZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
 
-  // Camouflage foliage clusters tucked around the rim behind the stump (non-colliding!)
+  // Camouflage foliage clusters tucked around the outer rim behind the stump (non-colliding!)
   const camoGeo = track(new THREE.DodecahedronGeometry(0.95, 0));
   [
-    new THREE.Vector3(-2.3, pitGroundY + 1.5, pitZ - 1.5),
-    new THREE.Vector3(2.3, pitGroundY + 1.5, pitZ - 1.5),
-    new THREE.Vector3(-2.1, pitGroundY + 1.2, pitZ + 1.4),
-    new THREE.Vector3(2.1, pitGroundY + 1.2, pitZ + 1.4),
+    new THREE.Vector3(-2.6, pitGroundY + 2.1, pitZ - 1.6),
+    new THREE.Vector3(2.6, pitGroundY + 2.1, pitZ - 1.6),
+    new THREE.Vector3(-2.4, pitGroundY + 1.9, pitZ + 1.5),
+    new THREE.Vector3(2.4, pitGroundY + 1.9, pitZ + 1.5),
   ].forEach((pos, idx) => {
     const bush = new THREE.Mesh(camoGeo, idx % 2 === 0 ? sakuraMat : barkMat);
     bush.position.copy(pos);
@@ -907,8 +919,8 @@ export function buildCanopyWorld(
     sakuraGroup.add(bush);
   });
 
-  const secretLight = new THREE.PointLight(0xff3b3b, 1.85, 9, 2);
-  secretLight.position.set(hubX, pitGroundY + 2.4, pitZ);
+  const secretLight = new THREE.PointLight(0xff3b3b, 2.6, 12, 1.8);
+  secretLight.position.set(hubX, pitGroundY + 2.8, pitZ);
   sakuraGroup.add(secretLight);
 
   // Button #1 (Secret Ground Button behind stump): Red BETA TESTER Shirt
@@ -1771,7 +1783,7 @@ export function buildCanopyWorld(
   const getSpawnPos = (mode: GameMode) =>
     mode === 'shadow_hunt' ? shadowSpawnPos : sakuraSpawnPos;
 
-  const getBoundsRadius = () => (activeMode === 'shadow_hunt' ? 105.0 : 68.5);
+  const getBoundsRadius = () => (activeMode === 'shadow_hunt' ? 105.0 : 71.5);
 
   const isInHidingRoom = (pos: THREE.Vector3): boolean => {
     for (const rm of hidingRoomsMeta) {
@@ -2170,6 +2182,7 @@ export function buildCanopyWorld(
     mirrorMesh.visible = visible;
     mirrorBacking.visible = visible;
     mirrorGoldRim.visible = visible;
+    mirrorSign.visible = visible;
     rightHubWallMesh.visible = visible;
   };
 

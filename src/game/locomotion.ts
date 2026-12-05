@@ -60,16 +60,18 @@ export interface VrInputFrame {
 }
 
 const GRAVITY = 15.2;
-const BODY_RADIUS = 0.34;
-const HAND_RADIUS = 0.145;
+const BODY_RADIUS = 0.22;
+const HAND_RADIUS = 0.155;
 const DESKTOP_REACH = 2.35;
 const MAX_SPEED = 20.0;
 const MAX_ALTITUDE = 50.0;
-const MAX_ARM_TETHER = 1.28;
-const VR_JUMP_MULTIPLIER = 1.28;
+const MAX_ARM_TETHER = 1.55;
+const VR_ARM_LENGTH_SCALE = 1.38;
+const VR_SHOULDER_DROP = 0.22;
+const VR_JUMP_MULTIPLIER = 1.08;
 const VR_MAX_LAUNCH_SPEED = 14.8;
-const TORSO_BELOW_EYE = 0.58;
-const TORSO_BEHIND_EYE = 0.14;
+const TORSO_BELOW_EYE = 0.44;
+const TORSO_BEHIND_EYE = 0.13;
 
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();
@@ -89,6 +91,7 @@ const _vrWorldHand = new THREE.Vector3();
 const _vrLocalDelta = new THREE.Vector3();
 const _vrReaction = new THREE.Vector3();
 const _vrHeadOffset = new THREE.Vector3();
+const _vrScaledLocal = new THREE.Vector3();
 const _rigQuat = new THREE.Quaternion();
 const _up = new THREE.Vector3(0, 1, 0);
 const _wishMove = new THREE.Vector3();
@@ -440,7 +443,8 @@ export class GorillaLocomotion {
       this.rigFloorPos.z + _vrHeadOffset.z + torsoBackZ,
     );
 
-    // 3. Process Left & Right Physical Grip Tracking (Pure Arm-Push Only)
+    // 3. Process Left & Right Physical Grip Tracking (Pure Arm-Push + Long Star Arms!)
+    const shoulderLocalY = vrInput.headLocalPos.y - VR_SHOULDER_DROP;
     const processVrHand = (
       hand: HandState,
       sample: VrControllerSample,
@@ -454,20 +458,27 @@ export class GorillaLocomotion {
         return;
       }
 
+      // Scale physical hand offset from shoulder so virtual Star arms reach comfortably to the ground
+      _vrScaledLocal.set(
+        vrInput.headLocalPos.x + (sample.localPos.x - vrInput.headLocalPos.x) * VR_ARM_LENGTH_SCALE,
+        shoulderLocalY + (sample.localPos.y - shoulderLocalY) * VR_ARM_LENGTH_SCALE,
+        vrInput.headLocalPos.z + (sample.localPos.z - vrInput.headLocalPos.z) * VR_ARM_LENGTH_SCALE,
+      );
+
       if (!this.hasPrevVrSample[key]) {
         this.hasPrevVrSample[key] = true;
-        hand.smoothedVrLocalPos.copy(sample.localPos);
-        hand.prevVrLocalPos.copy(sample.localPos);
+        hand.smoothedVrLocalPos.copy(_vrScaledLocal);
+        hand.prevVrLocalPos.copy(_vrScaledLocal);
         for (const v of hand.vrVelHistory) v.set(0, 0, 0);
       } else {
         // High-frequency exponential micro-jitter filter + teleport glitch guard
-        const jumpDist = hand.smoothedVrLocalPos.distanceTo(sample.localPos);
-        if (jumpDist > 0.65) {
-          hand.smoothedVrLocalPos.copy(sample.localPos);
-          hand.prevVrLocalPos.copy(sample.localPos);
+        const jumpDist = hand.smoothedVrLocalPos.distanceTo(_vrScaledLocal);
+        if (jumpDist > 0.85) {
+          hand.smoothedVrLocalPos.copy(_vrScaledLocal);
+          hand.prevVrLocalPos.copy(_vrScaledLocal);
           for (const v of hand.vrVelHistory) v.set(0, 0, 0);
         } else {
-          hand.smoothedVrLocalPos.lerp(sample.localPos, 0.78);
+          hand.smoothedVrLocalPos.lerp(_vrScaledLocal, 0.78);
         }
       }
 

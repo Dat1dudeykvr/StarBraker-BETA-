@@ -343,6 +343,8 @@ export class MultiplayerClient {
   public sendPose(
     pos: THREE.Vector3,
     yaw: number,
+    headPitch: number,
+    headRoll: number,
     leftHand: THREE.Vector3,
     rightHand: THREE.Vector3,
     rightHandDir: THREE.Vector3,
@@ -352,6 +354,8 @@ export class MultiplayerClient {
       type: 'pose',
       pos: { x: +pos.x.toFixed(3), y: +pos.y.toFixed(3), z: +pos.z.toFixed(3) },
       yaw: +yaw.toFixed(3),
+      headPitch: +headPitch.toFixed(3),
+      headRoll: +headRoll.toFixed(3),
       leftHand: { x: +leftHand.x.toFixed(3), y: +leftHand.y.toFixed(3), z: +leftHand.z.toFixed(3) },
       rightHand: {
         x: +rightHand.x.toFixed(3),

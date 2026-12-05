@@ -66,6 +66,8 @@ export interface RemotePlayerSnapshot {
   colorHex: number;
   pos: { x: number; y: number; z: number };
   yaw: number;
+  headPitch?: number;
+  headRoll?: number;
   leftHand: { x: number; y: number; z: number };
   rightHand: { x: number; y: number; z: number };
   rightHandDir?: { x: number; y: number; z: number };

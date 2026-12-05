@@ -149,6 +149,8 @@ export class CanopyGameEngine {
   private effectiveLoudness = 0;
   private tooLoud = false;
   private flashlightOn = false;
+  private headPitch = 0;
+  private headRoll = 0;
   private rightHandDir = new THREE.Vector3(0, 0, -1);
   private latestServerBots: BotSnapshot[] = [];
   private remoteMonster: MonsterSnapshot = {
@@ -170,7 +172,7 @@ export class CanopyGameEngine {
   private mirrorRt!: THREE.WebGLRenderTarget;
   private mirrorCam!: THREE.PerspectiveCamera;
   private mirrorEyePos = new THREE.Vector3();
-  private mirrorPassAccum = 0;
+  private mirrorPassAccum = 1.0;
 
   // Impact visual rings
   private pulsePool: SurfacePulse[] = [];
@@ -468,13 +470,12 @@ export class CanopyGameEngine {
     this.mirrorRt = new THREE.WebGLRenderTarget(mirrorRes, mirrorRes, {
       depthBuffer: true,
       stencilBuffer: false,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      generateMipmaps: false,
     });
-    this.mirrorRt.texture.wrapS = THREE.RepeatWrapping;
-    this.mirrorRt.texture.repeat.set(-1, 1);
-    this.mirrorRt.texture.offset.set(1, 0);
-    this.mirrorRt.texture.colorSpace = THREE.SRGBColorSpace;
     this.world.setMirrorTexture(this.mirrorRt.texture);
-    this.mirrorCam = new THREE.PerspectiveCamera(42, 3.35 / 2.75, 0.1, 120);
+    this.mirrorCam = new THREE.PerspectiveCamera(42, 3.35 / 2.75, 0.08, 120);
 
     this.bots = new BotManager(this.scene, textures.fur);
     this.remotePlayers = new RemotePlayerManager(this.scene, textures.fur);
@@ -961,43 +962,57 @@ export class CanopyGameEngine {
       this.mirrorEyePos.x < mPos.x - 0.1 && this.mirrorEyePos.distanceToSquared(mPos) <= 100.0;
     this.world.setMirrorActive(inFrontWithin10m);
     if (!inFrontWithin10m) {
+      this.mirrorPassAccum = 1.0;
       return;
     }
 
     this.mirrorPassAccum += dt;
-    const interval = this.isSoftwareGl ? 0.14 : 0.04;
+    const interval = this.isSoftwareGl ? 0.14 : 0.025;
     if (this.mirrorPassAccum < interval) return;
     this.mirrorPassAccum = 0;
 
+    // Exact virtual reflected eye & off-axis planar projection onto the 3.35m x 2.75m mirror glass
     const mirrorX = mPos.x;
-    const distToMirror = Math.max(0.8, mirrorX - this.mirrorEyePos.x);
+    const distToMirror = Math.max(0.18, mirrorX - this.mirrorEyePos.x);
     this.mirrorCam.position.set(
       2 * mirrorX - this.mirrorEyePos.x,
       this.mirrorEyePos.y,
       this.mirrorEyePos.z,
     );
-    this.mirrorCam.lookAt(mirrorX, mPos.y, mPos.z);
-    this.mirrorCam.fov = THREE.MathUtils.clamp(
-      (2 * Math.atan(1.375 / distToMirror) * 180) / Math.PI,
-      26,
-      82,
-    );
-    this.mirrorCam.updateProjectionMatrix();
+    this.mirrorCam.up.set(0, 1, 0);
+    this.mirrorCam.lookAt(this.mirrorEyePos.x, this.mirrorEyePos.y, this.mirrorEyePos.z);
+    this.mirrorCam.updateMatrixWorld(true);
+
+    const near = 0.08;
+    const scale = near / distToMirror;
+    const halfW = 3.35 * 0.5;
+    const halfH = 2.75 * 0.5;
+    const left = -(mPos.z + halfW - this.mirrorEyePos.z) * scale;
+    const right = -(mPos.z - halfW - this.mirrorEyePos.z) * scale;
+    const bottom = (mPos.y - halfH - this.mirrorEyePos.y) * scale;
+    const top = (mPos.y + halfH - this.mirrorEyePos.y) * scale;
+    this.mirrorCam.projectionMatrix.makePerspective(left, right, top, bottom, near, 120);
+    this.mirrorCam.projectionMatrixInverse.copy(this.mirrorCam.projectionMatrix).invert();
 
     const prevXrEnabled = this.renderer.xr.enabled;
     const prevTarget = this.renderer.getRenderTarget();
     const prevHeadVisible = this.playerGorilla.headGroup.visible;
+    const prevShadowAutoUpdate = this.renderer.shadowMap.autoUpdate;
 
     this.renderer.xr.enabled = false;
+    this.renderer.shadowMap.autoUpdate = false;
     this.playerGorilla.headGroup.visible = true;
+    this.playerGorilla.root.updateMatrixWorld(true);
     this.world.setMirrorVisibleForPass(false);
     this.renderer.setRenderTarget(this.mirrorRt);
+    this.renderer.setScissorTest(false);
     this.renderer.clear();
     this.renderer.render(this.scene, this.mirrorCam);
 
     this.renderer.setRenderTarget(prevTarget);
     this.world.setMirrorVisibleForPass(true);
     this.playerGorilla.headGroup.visible = prevHeadVisible;
+    this.renderer.shadowMap.autoUpdate = prevShadowAutoUpdate;
     this.renderer.xr.enabled = prevXrEnabled;
   }
 
@@ -1192,8 +1207,25 @@ export class CanopyGameEngine {
       const xrCam = this.renderer.xr.getCamera();
       _vrHeadPos.copy(xrCam.position);
       _vrHeadEuler.setFromQuaternion(xrCam.quaternion, 'YXZ');
-      xrCam.getWorldPosition(_vrHeadWorldPos);
-      xrCam.getWorldQuaternion(_vrHeadWorldQuat);
+      this.headPitch = THREE.MathUtils.clamp(_vrHeadEuler.x, -1.35, 1.35);
+      this.headRoll = THREE.MathUtils.clamp(_vrHeadEuler.z, -0.85, 0.85);
+
+      const vrFrame: VrInputFrame = {
+        headLocalPos: _vrHeadPos,
+        headLocalYaw: _vrHeadEuler.y,
+        left: leftData.sample,
+        right: rightData.sample,
+        turnStickX: rightData.stickX,
+      };
+
+      this.locomotion.stepVr(dt, this.world, vrFrame, this.locomotionStyle, powerScale);
+      this.playerRig.position.copy(this.locomotion.rigFloorPos);
+      this.playerRig.rotation.set(0, this.locomotion.rigYaw, 0);
+      this.playerRig.updateMatrixWorld(true);
+
+      // Compute true world-space VR head pose relative to the moved playerRig!
+      _vrHeadWorldPos.copy(_vrHeadPos).applyMatrix4(this.playerRig.matrixWorld);
+      _vrHeadWorldQuat.multiplyQuaternions(this.playerRig.quaternion, xrCam.quaternion);
 
       const menuBtn = leftData.faceSecondaryPressed || leftData.stickPressed;
       if (menuBtn && !this.prevVrMenuBtn) {
@@ -1217,7 +1249,6 @@ export class CanopyGameEngine {
       this.prevVrResetBtn = resetBtn;
 
       // Aim direction of right hand flashlight
-      rightData.rayController.updateMatrixWorld(true);
       _rightAimDir.set(0, 0, -1).transformDirection(rightData.rayController.matrixWorld).normalize();
       this.rightHandDir.copy(_rightAimDir);
 
@@ -1288,21 +1319,11 @@ export class CanopyGameEngine {
         );
       }
 
-      const vrFrame: VrInputFrame = {
-        headLocalPos: _vrHeadPos,
-        headLocalYaw: _vrHeadEuler.y,
-        left: leftData.sample,
-        right: rightData.sample,
-        turnStickX: rightData.stickX,
-      };
-
-      this.locomotion.stepVr(dt, this.world, vrFrame, this.locomotionStyle, powerScale);
-      this.playerRig.position.copy(this.locomotion.rigFloorPos);
-      this.playerRig.rotation.set(0, this.locomotion.rigYaw, 0);
-
       // Check pressable in-world 3D buttons (BETA TESTER shirt & AdMiN badge)
       this.checkWorldButtonPresses(leftData.sample.hapticActuator, rightData.sample.hapticActuator);
     } else {
+      this.headPitch = 0;
+      this.headRoll = 0;
       this.horrorFlashlight.intensity = this.mode === 'shadow_hunt' ? 0.65 : 0;
       this.playerRig.position.set(0, 0, 0);
       this.playerRig.rotation.set(0, 0, 0);
@@ -1342,9 +1363,16 @@ export class CanopyGameEngine {
       this.isVrActive ? this.locomotion.bodyPos : this.world.getSpawnPos(this.mode),
     );
 
-    // Pose Player's Star Torso, Hands & Right-Hand Flashlight!
+    // Pose Player's Star Torso, Moving Head (Yaw/Pitch/Roll), Hands & Right-Hand Flashlight!
+    const torsoLeanX = THREE.MathUtils.clamp(this.headPitch * 0.12, -0.14, 0.12);
     this.playerGorilla.root.position.copy(this.locomotion.bodyPos);
     this.playerGorilla.root.rotation.set(0, this.locomotion.headYaw, 0);
+    this.playerGorilla.bodyPivot.rotation.x = torsoLeanX;
+    this.playerGorilla.headGroup.rotation.set(
+      this.headPitch - torsoLeanX,
+      0,
+      this.headRoll,
+    );
     poseGorillaArmToWorldTarget(this.playerGorilla, 'left', this.locomotion.leftHand.worldPos);
     poseGorillaArmToWorldTarget(this.playerGorilla, 'right', this.locomotion.rightHand.worldPos);
     poseGorillaFlashlight(
@@ -1385,6 +1413,8 @@ export class CanopyGameEngine {
         this.multiplayer.sendPose(
           this.locomotion.bodyPos,
           this.locomotion.headYaw,
+          this.headPitch,
+          this.headRoll,
           this.locomotion.leftHand.worldPos,
           this.locomotion.rightHand.worldPos,
           this.rightHandDir,
