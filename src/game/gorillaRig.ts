@@ -15,6 +15,7 @@ export interface GorillaRig {
   chestMesh: THREE.Mesh;
   shirtGroup: THREE.Group;
   badgeMesh: THREE.Mesh;
+  betaBadgeMesh: THREE.Mesh;
   leftShoulderPivot: THREE.Group;
   leftElbowPivot: THREE.Group;
   leftHandMesh: THREE.Mesh;
@@ -37,8 +38,20 @@ export interface GorillaRig {
 
 const _shoulderWorld = new THREE.Vector3();
 const _targetLocal = new THREE.Vector3();
+const _armVec = new THREE.Vector3();
 const _armDir = new THREE.Vector3();
-const _quat = new THREE.Quaternion();
+const _poleVec = new THREE.Vector3();
+const _perpPole = new THREE.Vector3();
+const _upperDir = new THREE.Vector3();
+const _elbowLocal = new THREE.Vector3();
+const _forearmDir = new THREE.Vector3();
+const _localForearmDir = new THREE.Vector3();
+const _ikBasisX = new THREE.Vector3();
+const _ikBasisY = new THREE.Vector3();
+const _ikBasisZ = new THREE.Vector3();
+const _ikRotMat = new THREE.Matrix4();
+const _shoulderQuat = new THREE.Quaternion();
+const _shoulderInvQuat = new THREE.Quaternion();
 const _rootInvQuat = new THREE.Quaternion();
 const _localAim = new THREE.Vector3();
 const _downAxis = new THREE.Vector3(0, -1, 0);
@@ -46,6 +59,7 @@ const _negZ = new THREE.Vector3(0, 0, -1);
 
 let cachedShirtTex: THREE.CanvasTexture | null = null;
 let cachedAdminBadgeTex: THREE.CanvasTexture | null = null;
+let cachedBetaBadgeTex: THREE.CanvasTexture | null = null;
 
 function getBetaTesterShirtTexture(): THREE.CanvasTexture {
   if (cachedShirtTex) return cachedShirtTex;
@@ -122,6 +136,41 @@ function getAdminBadgeTexture(): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   cachedAdminBadgeTex = tex;
+  return tex;
+}
+
+function getBetaBadgeTexture(): THREE.CanvasTexture {
+  if (cachedBetaBadgeTex) return cachedBetaBadgeTex;
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+
+  ctx.fillStyle = '#991b1b';
+  ctx.fillRect(0, 0, 256, 128);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(8, 8, 240, 112);
+  ctx.fillStyle = '#dc2626';
+  ctx.fillRect(15, 15, 226, 98);
+
+  ctx.fillStyle = '#fef08a';
+  ctx.fillRect(22, 22, 10, 10);
+  ctx.fillRect(224, 22, 10, 10);
+  ctx.fillRect(22, 96, 10, 10);
+  ctx.fillRect(224, 96, 10, 10);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 40px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('BETA', 128, 46);
+  ctx.font = 'bold 34px sans-serif';
+  ctx.fillText('TESTER', 128, 88);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  cachedBetaBadgeTex = tex;
   return tex;
 }
 
@@ -210,8 +259,8 @@ export function createGorillaRig(
   torsoMesh.add(upperBackRidge);
 
   // Neck fur collar
-  const neckRuff = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 0.12, 8), furMat);
-  neckRuff.position.set(0, 0.37, -0.02);
+  const neckRuff = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.21, 0.1, 8), furMat);
+  neckRuff.position.set(0, 0.34, -0.01);
   torsoMesh.add(neckRuff);
 
   // Rare Player-Only Cosmetic #1: Red "BETA TESTER" Shirt
@@ -280,9 +329,24 @@ export function createGorillaRig(
   badgeMesh.visible = false;
   bodyPivot.add(badgeMesh);
 
+  // Code-Gated Rare Cosmetic #3: Crimson & White "BETA TESTER" Chest Badge
+  const betaBadgeMat = new THREE.MeshStandardMaterial({
+    map: getBetaBadgeTexture(),
+    emissive: 0xffffff,
+    emissiveMap: getBetaBadgeTexture(),
+    emissiveIntensity: 0.28,
+    roughness: 0.35,
+    metalness: 0.25,
+  });
+  const betaBadgeMesh = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.088, 0.022), betaBadgeMat);
+  betaBadgeMesh.position.set(0.17, 0.28, -0.285);
+  betaBadgeMesh.rotation.set(-0.18, Math.PI + 0.14, 0);
+  betaBadgeMesh.visible = false;
+  bodyPivot.add(betaBadgeMesh);
+
   // 2. Upgraded Faceted Star Head (sculpted brow, cheek ridges, glowing eye glints, ears)
   const headGroup = new THREE.Group();
-  headGroup.position.set(0, 0.51, -0.05);
+  headGroup.position.set(0, 0.55, -0.05);
   if (options.hideHead) {
     headGroup.visible = false;
   }
@@ -513,6 +577,7 @@ export function createGorillaRig(
     chestMesh,
     shirtGroup,
     badgeMesh,
+    betaBadgeMesh,
     leftShoulderPivot: leftArm.shoulderPivot,
     leftElbowPivot: leftArm.elbowPivot,
     leftHandMesh: leftArm.handMesh,
@@ -572,9 +637,15 @@ export function poseGorillaFlashlight(
   }
 }
 
-export function setGorillaCosmetics(rig: GorillaRig, shirt: StarShirt, badge: StarBadge) {
+export function setGorillaCosmetics(
+  rig: GorillaRig,
+  shirt: StarShirt,
+  badge: StarBadge,
+  betaBadge = false,
+) {
   rig.shirtGroup.visible = shirt === 'beta_tester';
   rig.badgeMesh.visible = badge === 'admin';
+  rig.betaBadgeMesh.visible = Boolean(betaBadge);
 }
 
 export function updateWristWatch(
@@ -789,20 +860,70 @@ export function poseGorillaArmToWorldTarget(
 ) {
   const shoulder = side === 'left' ? rig.leftShoulderPivot : rig.rightShoulderPivot;
   const elbow = side === 'left' ? rig.leftElbowPivot : rig.rightElbowPivot;
+  const sideSign = side === 'left' ? -1 : 1;
+
+  // Segment lengths matching buildArm geometry (upperArm = 0.44m, elbow-to-hand-center = 0.46m)
+  const L1 = 0.44;
+  const L2 = 0.46;
 
   rig.root.updateMatrixWorld(true);
   shoulder.getWorldPosition(_shoulderWorld);
 
   _targetLocal.copy(handWorldPos);
   rig.bodyPivot.worldToLocal(_targetLocal);
-  _armDir.copy(_targetLocal).sub(shoulder.position);
-  const dist = Math.max(0.18, Math.min(0.88, _armDir.length()));
-  _armDir.normalize();
+  _armVec.copy(_targetLocal).sub(shoulder.position);
 
-  _quat.setFromUnitVectors(_downAxis, _armDir);
-  shoulder.quaternion.copy(_quat);
+  const rawDist = _armVec.length();
+  const minDist = 0.08;
+  const maxDist = L1 + L2 - 0.004;
+  const dist = Math.max(minDist, Math.min(maxDist, rawDist));
 
-  const reachRatio = Math.max(0.25, Math.min(1, dist / 0.88));
-  const bend = (1 - reachRatio) * 1.15;
-  elbow.rotation.set(-bend, 0, 0);
+  if (rawDist > 0.0001) {
+    _armDir.copy(_armVec).divideScalar(rawDist);
+  } else {
+    _armDir.set(sideSign * 0.3, -0.8, -0.4).normalize();
+  }
+
+  // Pole direction keeps elbow flaring naturally outward, back (+Z), and slightly downward
+  _poleVec.set(sideSign * 0.72, -0.38, 0.78).normalize();
+  _perpPole.copy(_poleVec).addScaledVector(_armDir, -_poleVec.dot(_armDir));
+  if (_perpPole.lengthSq() < 0.0004) {
+    _perpPole.set(sideSign, 0, 0.35).addScaledVector(_armDir, -_armDir.x * sideSign - _armDir.z * 0.35);
+  }
+  _perpPole.normalize();
+
+  // Law of cosines: bend upper arm out toward the elbow pole so pulling hand close folds whole arm naturally
+  const cosAlpha = THREE.MathUtils.clamp(
+    (L1 * L1 + dist * dist - L2 * L2) / (2 * L1 * dist),
+    -1,
+    1,
+  );
+  const sinAlpha = Math.sqrt(Math.max(0, 1 - cosAlpha * cosAlpha));
+  _upperDir.copy(_armDir).multiplyScalar(cosAlpha).addScaledVector(_perpPole, sinAlpha).normalize();
+
+  // Orient shoulderPivot so its -Y axis points along _upperDir and its plane stays aligned with _perpPole
+  _ikBasisY.copy(_upperDir).negate();
+  _ikBasisX.crossVectors(_perpPole, _ikBasisY);
+  if (_ikBasisX.lengthSq() < 0.0001) {
+    _ikBasisX.set(1, 0, 0);
+  } else {
+    _ikBasisX.normalize();
+  }
+  _ikBasisZ.crossVectors(_ikBasisX, _ikBasisY).normalize();
+  _ikRotMat.makeBasis(_ikBasisX, _ikBasisY, _ikBasisZ);
+  _shoulderQuat.setFromRotationMatrix(_ikRotMat);
+  shoulder.quaternion.copy(_shoulderQuat);
+
+  // Solve elbow position in bodyPivot space, then aim forearm from elbow straight to hand target
+  _elbowLocal.copy(shoulder.position).addScaledVector(_upperDir, L1);
+  _forearmDir.copy(_targetLocal).sub(_elbowLocal);
+  if (_forearmDir.lengthSq() < 0.0001) {
+    _forearmDir.copy(_upperDir);
+  } else {
+    _forearmDir.normalize();
+  }
+
+  _shoulderInvQuat.copy(_shoulderQuat).invert();
+  _localForearmDir.copy(_forearmDir).applyQuaternion(_shoulderInvQuat).normalize();
+  elbow.quaternion.setFromUnitVectors(_downAxis, _localForearmDir);
 }

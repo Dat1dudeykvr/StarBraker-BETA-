@@ -33,11 +33,14 @@ interface ServerPlayer {
   loudness: number;
   shirt: StarShirt;
   badge: StarBadge;
+  betaBadge: boolean;
   isAdmin: boolean;
+  isBetaUnlocked: boolean;
   tagCooldownUntil: number;
   lastHeartbeat: number;
   lastPoseTime: number;
   speed: number;
+  vel: Vec3;
   socket: WebSocket;
 }
 
@@ -65,6 +68,13 @@ interface ServerMonster {
   patrolNode: number;
 }
 
+interface AiMemory {
+  perchHeat: number[];
+  roomHeat: number[];
+  roomSweepCooldownUntil: number[];
+  jukeBias: number;
+}
+
 interface GameRoom {
   id: string;
   mode: GameMode;
@@ -75,6 +85,7 @@ interface GameRoom {
   players: Map<string, ServerPlayer>;
   bots: ServerBot[];
   monster: ServerMonster;
+  aiMemory: AiMemory;
 }
 
 interface StoredAdminHash {
@@ -91,6 +102,7 @@ const MAX_SHADOW_HUNT_PLAYERS = 10;
 const TARGET_TAG_TOTAL = 10; // 1 human + 9 AI = 10 max -> each joining human replaces 1 AI until 10 humans!
 const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const ADMIN_HASH_FILE = path.resolve('.starbraker-admin.json');
+const BETA_HASH_FILE = path.resolve('.starbraker-beta.json');
 
 function getMaxPlayersForRoom(room: GameRoom): number {
   return room.mode === 'tag' ? MAX_TAG_PLAYERS : MAX_SHADOW_HUNT_PLAYERS;
@@ -196,6 +208,7 @@ function isInHidingRoom(pos: Vec3): boolean {
 
 const rooms = new Map<string, GameRoom>();
 const adminSessions = new Map<string, number>();
+const betaSessions = new Map<string, number>();
 
 let persistedAdminHash: StoredAdminHash | null = null;
 try {
@@ -207,6 +220,334 @@ try {
   }
 } catch {
   persistedAdminHash = null;
+}
+
+let persistedBetaHash: StoredAdminHash | null = null;
+try {
+  if (fs.existsSync(BETA_HASH_FILE)) {
+    const raw = JSON.parse(fs.readFileSync(BETA_HASH_FILE, 'utf8')) as Partial<StoredAdminHash>;
+    if (typeof raw.salt === 'string' && typeof raw.hash === 'string') {
+      persistedBetaHash = { salt: raw.salt, hash: raw.hash };
+    }
+  }
+} catch {
+  persistedBetaHash = null;
+}
+
+interface BoxObstacle {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+}
+
+interface CylObstacle {
+  x: number;
+  z: number;
+  minY: number;
+  maxY: number;
+  radiusBottom: number;
+  radiusTop: number;
+}
+
+interface ShadowAabb {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+const SHADOW_WALL_AABBS: ShadowAabb[] = (() => {
+  const walls: ShadowAabb[] = [];
+  const pushRect = (cx: number, cz: number, w: number, d: number) => {
+    walls.push({ minX: cx - w * 0.5, maxX: cx + w * 0.5, minZ: cz - d * 0.5, maxZ: cz + d * 0.5 });
+  };
+
+  // Perimeter walls
+  pushRect(0, -63.1, 128.0, 1.0);
+  pushRect(-63.1, 0, 1.0, 128.0);
+  pushRect(63.1, 0, 1.0, 128.0);
+  pushRect(-32.85, 63.1, 60.5, 1.0);
+  pushRect(32.85, 63.1, 60.5, 1.0);
+  pushRect(-3.0, 69.5, 0.8, 13.0);
+  pushRect(3.0, 69.5, 0.8, 13.0);
+
+  const colCenters = [-45, -15, 15, 45];
+  const rowCenters = [40, 0, -40];
+  const blockW = 24.8;
+  const blockD = 34.8;
+  const wallT = 0.7;
+  const doorW = 4.6;
+  const hidingCfg = new Map<string, { w: boolean; e: boolean; s: boolean; n: boolean }>([
+    ['0,0', { w: true, e: false, s: true, n: false }],
+    ['2,0', { w: true, e: false, s: true, n: false }],
+    ['1,1', { w: false, e: true, s: false, n: true }],
+    ['3,1', { w: true, e: false, s: false, n: true }],
+    ['0,2', { w: false, e: true, s: true, n: false }],
+    ['2,2', { w: true, e: false, s: true, n: false }],
+  ]);
+
+  for (let r = 0; r < rowCenters.length; r++) {
+    for (let c = 0; c < colCenters.length; c++) {
+      const cx = colCenters[c];
+      const cz = rowCenters[r];
+      const cfg = hidingCfg.get(`${c},${r}`);
+      if (!cfg) {
+        pushRect(cx, cz, blockW, blockD);
+        continue;
+      }
+      const hw = blockW * 0.5;
+      const hd = blockD * 0.5;
+      const segD = (blockD - doorW) * 0.5;
+      const segW = (blockW - doorW) * 0.5;
+
+      if (cfg.w) {
+        pushRect(cx - hw + wallT * 0.5, cz - (doorW * 0.5 + segD * 0.5), wallT, segD);
+        pushRect(cx - hw + wallT * 0.5, cz + (doorW * 0.5 + segD * 0.5), wallT, segD);
+      } else {
+        pushRect(cx - hw + wallT * 0.5, cz, wallT, blockD);
+      }
+      if (cfg.e) {
+        pushRect(cx + hw - wallT * 0.5, cz - (doorW * 0.5 + segD * 0.5), wallT, segD);
+        pushRect(cx + hw - wallT * 0.5, cz + (doorW * 0.5 + segD * 0.5), wallT, segD);
+      } else {
+        pushRect(cx + hw - wallT * 0.5, cz, wallT, blockD);
+      }
+      if (cfg.n) {
+        pushRect(cx - (doorW * 0.5 + segW * 0.5), cz - hd + wallT * 0.5, segW, wallT);
+        pushRect(cx + (doorW * 0.5 + segW * 0.5), cz - hd + wallT * 0.5, segW, wallT);
+      } else {
+        pushRect(cx, cz - hd + wallT * 0.5, blockW, wallT);
+      }
+      if (cfg.s) {
+        pushRect(cx - (doorW * 0.5 + segW * 0.5), cz + hd - wallT * 0.5, segW, wallT);
+        pushRect(cx + (doorW * 0.5 + segW * 0.5), cz + hd - wallT * 0.5, segW, wallT);
+      } else {
+        pushRect(cx, cz + hd - wallT * 0.5, blockW, wallT);
+      }
+
+      // Interior room lockers, crates & support pillars
+      pushRect(cx - 6.5, cz - 10.2, 4.8, 1.4);
+      pushRect(cx + 6.5, cz + 10.2, 4.8, 1.4);
+      pushRect(cx - 7.5, cz + 8.5, 2.4, 2.4);
+      pushRect(cx + 7.2, cz - 8.5, 2.2, 2.2);
+      pushRect(cx - 4.2, cz - 2.5, 1.5, 1.5);
+      pushRect(cx + 4.2, cz + 2.5, 1.5, 1.5);
+    }
+  }
+  return walls;
+})();
+
+const TAG_OBSTACLE_BOXES: BoxObstacle[] = (() => {
+  const boxes: BoxObstacle[] = [];
+  const pushBox = (cx: number, cy: number, cz: number, w: number, h: number, d: number) => {
+    boxes.push({
+      minX: cx - w * 0.5,
+      maxX: cx + w * 0.5,
+      minY: cy - h * 0.5,
+      maxY: cy + h * 0.5,
+      minZ: cz - d * 0.5,
+      maxZ: cz + d * 0.5,
+    });
+  };
+  // Start Hub Stump deck & perimeter walls
+  pushBox(0, 9.0, 56.5, 12.0, 0.7, 11.0);
+  pushBox(-5.7, 11.3, 56.5, 0.75, 4.6, 11.0);
+  pushBox(5.7, 11.3, 56.5, 0.75, 4.6, 11.0);
+  pushBox(0, 11.3, 61.8, 12.0, 4.6, 0.75);
+  pushBox(-4.4, 11.3, 51.3, 2.6, 4.6, 0.7);
+  pushBox(4.4, 11.3, 51.3, 2.6, 4.6, 0.7);
+  // Pagoda plinth + cores
+  pushBox(26.0, 4.9, -25.0, 10.8, 1.0, 10.8);
+  pushBox(26.0, 7.5, -25.0, 4.8, 4.0, 4.8);
+  // Shinto Tea House core
+  pushBox(-22.0, 3.0, -2.0, 6.8, 4.2, 6.2);
+  // Pinch Chimney walls
+  pushBox(-33.2, 6.5, 16.0, 0.8, 13.2, 7.6);
+  pushBox(-30.7, 6.5, 16.0, 0.8, 13.2, 7.6);
+  // Boulders
+  pushBox(-18.0, 1.1, 21.0, 3.2, 2.4, 3.2);
+  pushBox(18.0, 1.0, 4.0, 2.8, 2.2, 2.8);
+  return boxes;
+})();
+
+const TAG_OBSTACLE_CYLS: CylObstacle[] = [
+  // Giant Sakura Tree trunk
+  { x: -6.0, z: -14.0, minY: -0.5, maxY: 19.0, radiusBottom: 3.0, radiusTop: 1.75 },
+  // Start Hub Stump solid trunk
+  { x: 0.0, z: 56.5, minY: -1.0, maxY: 9.0, radiusBottom: 6.4, radiusTop: 5.8 },
+  // Satellite Sakura Trees
+  { x: -34.0, z: -28.0, minY: -0.5, maxY: 15.0, radiusBottom: 1.45, radiusTop: 0.8 },
+  { x: 2.0, z: -42.0, minY: -0.5, maxY: 16.0, radiusBottom: 1.45, radiusTop: 0.8 },
+  { x: 40.0, z: -32.0, minY: -0.5, maxY: 14.0, radiusBottom: 1.45, radiusTop: 0.8 },
+  { x: 24.0, z: 34.0, minY: -0.5, maxY: 13.0, radiusBottom: 1.45, radiusTop: 0.8 },
+  { x: -24.0, z: 35.0, minY: -0.5, maxY: 13.0, radiusBottom: 1.45, radiusTop: 0.8 },
+  { x: -46.0, z: -4.0, minY: -0.5, maxY: 14.0, radiusBottom: 1.45, radiusTop: 0.8 },
+  { x: 44.0, z: 18.0, minY: -0.5, maxY: 13.5, radiusBottom: 1.45, radiusTop: 0.8 },
+];
+
+function segmentIntersectsRectXZ(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  rect: ShadowAabb,
+  pad: number,
+): boolean {
+  const minX = rect.minX - pad;
+  const maxX = rect.maxX + pad;
+  const minZ = rect.minZ - pad;
+  const maxZ = rect.maxZ + pad;
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dz = bz - az;
+
+  const clip = (p: number, q: number): boolean => {
+    if (Math.abs(p) < 1e-8) return q >= 0;
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+
+  if (
+    clip(-dx, ax - minX) &&
+    clip(dx, maxX - ax) &&
+    clip(-dz, az - minZ) &&
+    clip(dz, maxZ - az)
+  ) {
+    return t0 <= t1;
+  }
+  return false;
+}
+
+function segmentBlockedByShadowWall(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  pad = 0.42,
+): boolean {
+  for (let i = 0; i < SHADOW_WALL_AABBS.length; i++) {
+    if (segmentIntersectsRectXZ(ax, az, bx, bz, SHADOW_WALL_AABBS[i], pad)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveCircleAgainstShadowWalls(pos: Vec3, radius: number): boolean {
+  let hitAny = false;
+  const rSq = radius * radius;
+  for (let iter = 0; iter < 2; iter++) {
+    for (let i = 0; i < SHADOW_WALL_AABBS.length; i++) {
+      const b = SHADOW_WALL_AABBS[i];
+      const cx = Math.max(b.minX, Math.min(b.maxX, pos.x));
+      const cz = Math.max(b.minZ, Math.min(b.maxZ, pos.z));
+      const dx = pos.x - cx;
+      const dz = pos.z - cz;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < rSq) {
+        hitAny = true;
+        if (dSq > 1e-8) {
+          const dist = Math.sqrt(dSq);
+          const pen = radius - dist;
+          pos.x += (dx / dist) * pen;
+          pos.z += (dz / dist) * pen;
+        } else {
+          const dLeft = Math.abs(pos.x - b.minX);
+          const dRight = Math.abs(b.maxX - pos.x);
+          const dTop = Math.abs(pos.z - b.minZ);
+          const dBot = Math.abs(b.maxZ - pos.z);
+          const m = Math.min(dLeft, dRight, dTop, dBot);
+          if (m === dLeft) pos.x = b.minX - radius;
+          else if (m === dRight) pos.x = b.maxX + radius;
+          else if (m === dTop) pos.z = b.minZ - radius;
+          else pos.z = b.maxZ + radius;
+        }
+      }
+    }
+  }
+  return hitAny;
+}
+
+function resolveBotTagObstacles(bot: ServerBot, radius: number): { hitWall: boolean; nx: number; nz: number } {
+  let hitWall = false;
+  let lastNx = 0;
+  let lastNz = 0;
+  const rSq = radius * radius;
+
+  for (const b of TAG_OBSTACLE_BOXES) {
+    const cx = Math.max(b.minX, Math.min(b.maxX, bot.pos.x));
+    const cy = Math.max(b.minY, Math.min(b.maxY, bot.pos.y));
+    const cz = Math.max(b.minZ, Math.min(b.maxZ, bot.pos.z));
+    const dx = bot.pos.x - cx;
+    const dy = bot.pos.y - cy;
+    const dz = bot.pos.z - cz;
+    const dSq = dx * dx + dy * dy + dz * dz;
+    if (dSq < rSq) {
+      if (dSq > 1e-8) {
+        const dist = Math.sqrt(dSq);
+        const pen = radius - dist;
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const nz = dz / dist;
+        bot.pos.x += nx * pen;
+        bot.pos.y += ny * pen;
+        bot.pos.z += nz * pen;
+        const vn = bot.vel.x * nx + bot.vel.y * ny + bot.vel.z * nz;
+        if (vn < 0) {
+          bot.vel.x -= nx * vn;
+          bot.vel.y -= ny * vn;
+          bot.vel.z -= nz * vn;
+        }
+        if (Math.abs(ny) < 0.55) {
+          hitWall = true;
+          lastNx = nx;
+          lastNz = nz;
+        }
+      } else {
+        bot.pos.y = b.maxY + radius;
+        bot.vel.y = Math.max(0, bot.vel.y);
+      }
+    }
+  }
+
+  for (const c of TAG_OBSTACLE_CYLS) {
+    if (bot.pos.y + radius < c.minY || bot.pos.y - radius > c.maxY) continue;
+    const clampedY = Math.max(c.minY, Math.min(c.maxY, bot.pos.y));
+    const t = c.maxY > c.minY ? (clampedY - c.minY) / (c.maxY - c.minY) : 0;
+    const cylR = c.radiusBottom + (c.radiusTop - c.radiusBottom) * t;
+    const dx = bot.pos.x - c.x;
+    const dz = bot.pos.z - c.z;
+    const dist = Math.hypot(dx, dz);
+    const minDist = cylR + radius;
+    if (dist < minDist) {
+      const nx = dist > 1e-5 ? dx / dist : 1;
+      const nz = dist > 1e-5 ? dz / dist : 0;
+      const pen = minDist - dist;
+      bot.pos.x += nx * pen;
+      bot.pos.z += nz * pen;
+      const vn = bot.vel.x * nx + bot.vel.z * nz;
+      if (vn < 0) {
+        bot.vel.x -= nx * vn;
+        bot.vel.z -= nz * vn;
+      }
+      hitWall = true;
+      lastNx = nx;
+      lastNz = nz;
+    }
+  }
+
+  return { hitWall, nx: lastNx, nz: lastNz };
 }
 
 function sakuraGroundHeight(x: number, z: number): number {
@@ -221,6 +562,9 @@ function sakuraGroundHeight(x: number, z: number): number {
   const startDist = Math.hypot(x, z - 56.5);
   const startHill =
     startDist < 14.0 ? 4.4 * Math.pow(Math.cos((startDist / 14.0) * (Math.PI * 0.5)), 1.3) : 0;
+  const pitDist = Math.hypot(x / 1.15, z - 66.2);
+  const secretPitDip =
+    pitDist < 3.6 ? -2.2 * Math.cos((pitDist / 3.6) * (Math.PI * 0.5)) : 0;
   const undulation =
     Math.sin(x * 0.05) * Math.cos(z * 0.05) * 0.52 +
     Math.sin(x * 0.12 + 1.1) * Math.sin(z * 0.11) * 0.2;
@@ -231,27 +575,50 @@ function sakuraGroundHeight(x: number, z: number): number {
     rim = smooth * 18.0 + Math.sin(Math.atan2(z, x) * 6) * smooth * 2.2;
   }
   const centerFade = Math.min(1, Math.max(0, (r - 8) / 14));
-  return undulation * centerFade + streamDip + pagodaHill + startHill + rim;
+  return undulation * centerFade + streamDip + pagodaHill + startHill + secretPitDip + rim;
 }
 
 function nextHallwayStep(fromPos: Vec3, goalPos: Vec3): Vec3 {
-  let startNode = 0;
-  let goalNode = 0;
-  let minS = Infinity;
-  let minG = Infinity;
+  // Go straight to target only when there is clear corridor/doorway line of sight
+  if (!segmentBlockedByShadowWall(fromPos.x, fromPos.z, goalPos.x, goalPos.z, 0.52)) {
+    return goalPos;
+  }
+
+  let startNode = -1;
+  let goalNode = -1;
+  let minVisS = Infinity;
+  let minVisG = Infinity;
+  let fallbackS = 0;
+  let fallbackG = 0;
+  let minAnyS = Infinity;
+  let minAnyG = Infinity;
+
   for (let i = 0; i < HALLWAY_NODES.length; i++) {
-    const ds = distSq(fromPos, HALLWAY_NODES[i]);
-    if (ds < minS) {
-      minS = ds;
+    const node = HALLWAY_NODES[i];
+    const ds = distSq(fromPos, node);
+    if (ds < minAnyS) {
+      minAnyS = ds;
+      fallbackS = i;
+    }
+    if (ds < minVisS && !segmentBlockedByShadowWall(fromPos.x, fromPos.z, node.x, node.z, 0.36)) {
+      minVisS = ds;
       startNode = i;
     }
-    const dg = distSq(goalPos, HALLWAY_NODES[i]);
-    if (dg < minG) {
-      minG = dg;
+
+    const dg = distSq(goalPos, node);
+    if (dg < minAnyG) {
+      minAnyG = dg;
+      fallbackG = i;
+    }
+    if (dg < minVisG && !segmentBlockedByShadowWall(goalPos.x, goalPos.z, node.x, node.z, 0.36)) {
+      minVisG = dg;
       goalNode = i;
     }
   }
-  if (startNode === goalNode) return goalPos;
+
+  if (startNode === -1) startNode = fallbackS;
+  if (goalNode === -1) goalNode = fallbackG;
+  if (startNode === goalNode) return HALLWAY_NODES[startNode];
 
   // BFS shortest hallway corridor hop
   const visited = new Array<boolean>(HALLWAY_NODES.length).fill(false);
@@ -324,6 +691,44 @@ function verifyAdminToken(token: unknown): boolean {
   if (!exp) return false;
   if (Date.now() > exp) {
     adminSessions.delete(token);
+    return false;
+  }
+  return true;
+}
+
+function isBetaConfigured(): boolean {
+  const envPass = process.env.BETA_PASSCODE?.trim();
+  return Boolean((envPass && envPass.length >= 4) || persistedBetaHash);
+}
+
+function verifyBetaPasscode(passcode: string): boolean {
+  const clean = passcode.trim();
+  if (clean.length < 4) return false;
+  const envPass = process.env.BETA_PASSCODE?.trim();
+  if (envPass && envPass.length >= 4) {
+    const a = crypto.createHash('sha256').update(clean).digest();
+    const b = crypto.createHash('sha256').update(envPass).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+  if (persistedBetaHash) {
+    const candidate = hashPasscode(clean, persistedBetaHash.salt);
+    return timingSafeHexEqual(candidate.hash, persistedBetaHash.hash);
+  }
+  return false;
+}
+
+function createBetaToken(): string {
+  const token = crypto.randomBytes(32).toString('hex');
+  betaSessions.set(token, Date.now() + ADMIN_TOKEN_TTL_MS);
+  return token;
+}
+
+function verifyBetaToken(token: unknown): boolean {
+  if (typeof token !== 'string' || token.length < 16) return false;
+  const exp = betaSessions.get(token);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    betaSessions.delete(token);
     return false;
   }
   return true;
@@ -440,6 +845,12 @@ function getOrCreateRoom(roomId: string): GameRoom {
       players: new Map(),
       bots: createInitialBots(),
       monster: createInitialMonster(),
+      aiMemory: {
+        perchHeat: new Array<number>(TAG_PERCHES.length).fill(0),
+        roomHeat: new Array<number>(HIDING_ROOMS.length).fill(0),
+        roomSweepCooldownUntil: new Array<number>(HIDING_ROOMS.length).fill(0),
+        jukeBias: 0,
+      },
     };
     rooms.set(roomId, room);
   }
@@ -486,6 +897,7 @@ function serializePlayer(p: ServerPlayer) {
     loudness: p.loudness,
     shirt: p.shirt,
     badge: p.badge,
+    betaBadge: p.betaBadge,
     isAdmin: p.isAdmin,
   };
 }
@@ -627,6 +1039,50 @@ async function main() {
     res.json({ ok: true, token });
   });
 
+  app.get('/api/beta/status', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    res.json({
+      configured: isBetaConfigured(),
+      authenticated: verifyBetaToken(token),
+      envLocked: Boolean(process.env.BETA_PASSCODE && process.env.BETA_PASSCODE.trim().length >= 4),
+    });
+  });
+
+  app.post('/api/beta/claim', (req, res) => {
+    if (isBetaConfigured()) {
+      res.status(409).json({ error: 'Beta badge code already configured. Enter the code instead.' });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (passcode.length < 4 || passcode.length > 64) {
+      res.status(400).json({ error: 'Beta code must be 4–64 characters.' });
+      return;
+    }
+    persistedBetaHash = hashPasscode(passcode);
+    try {
+      fs.writeFileSync(BETA_HASH_FILE, JSON.stringify(persistedBetaHash), { mode: 0o600 });
+    } catch {
+      // Ephemeral filesystem fallback keeps hash in memory
+    }
+    const token = createBetaToken();
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/beta/login', (req, res) => {
+    if (!isBetaConfigured()) {
+      res.status(400).json({ error: 'Beta badge code not configured yet.' });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (!verifyBetaPasscode(passcode)) {
+      res.status(401).json({ error: 'Invalid Beta Tester code.' });
+      return;
+    }
+    const token = createBetaToken();
+    res.json({ ok: true, token });
+  });
+
   app.get('/.well-known/assetlinks.json', (_req, res) => {
     const packageName = process.env.QUEST_PACKAGE_NAME || 'com.starbraker.vr';
     const fingerprintsRaw = process.env.QUEST_SHA256_FINGERPRINT || '';
@@ -697,8 +1153,10 @@ async function main() {
         const name = sanitizeName(msg.name);
         const colorHex = sanitizeColor(msg.colorHex);
         const isAdmin = verifyAdminToken(msg.adminToken);
+        const isBetaUnlocked = verifyBetaToken(msg.betaToken);
         const shirt = sanitizeShirt(msg.shirt);
         const badge: StarBadge = isAdmin && msg.badge === 'admin' ? 'admin' : null;
+        const betaBadge = isBetaUnlocked && Boolean(msg.betaBadge);
 
         const room = getOrCreateRoom(roomId);
         const roomMax = getMaxPlayersForRoom(room);
@@ -737,11 +1195,14 @@ async function main() {
             loudness: 0,
             shirt,
             badge,
+            betaBadge,
             isAdmin,
+            isBetaUnlocked,
             tagCooldownUntil: now + 1000,
             lastHeartbeat: now,
             lastPoseTime: now,
             speed: 0,
+            vel: { x: 0, y: 0, z: 0 },
             socket,
           };
           room.players.set(playerId, player);
@@ -771,7 +1232,9 @@ async function main() {
           player.colorHex = colorHex;
           player.shirt = shirt;
           player.isAdmin = isAdmin || player.isAdmin;
+          player.isBetaUnlocked = isBetaUnlocked || player.isBetaUnlocked;
           player.badge = player.isAdmin && msg.badge === 'admin' ? 'admin' : player.badge;
+          player.betaBadge = player.isBetaUnlocked ? Boolean(msg.betaBadge) : false;
           player.lastHeartbeat = now;
         }
 
@@ -808,11 +1271,25 @@ async function main() {
         return;
       }
 
+      if (msg.type === 'beta:auth') {
+        if (verifyBetaToken(msg.token)) {
+          player.isBetaUnlocked = true;
+          sendJson(socket, { type: 'beta:verified', isBetaUnlocked: true });
+        } else {
+          sendJson(socket, { type: 'room:error', message: 'Beta badge code token expired or invalid' });
+        }
+        return;
+      }
+
       if (msg.type === 'pose') {
         const maxRad = room.mode === 'shadow_hunt' ? 108.0 : 70.0;
         const nextPos = clampVec3(msg.pos, player.pos, maxRad);
         const dtPose = Math.max(0.02, (now - player.lastPoseTime) / 1000);
-        const instSpeed = Math.min(14.5, Math.hypot(nextPos.x - player.pos.x, nextPos.z - player.pos.z) / dtPose);
+        const rawVx = Math.max(-13, Math.min(13, (nextPos.x - player.pos.x) / dtPose));
+        const rawVz = Math.max(-13, Math.min(13, (nextPos.z - player.pos.z) / dtPose));
+        player.vel.x = player.vel.x * 0.65 + rawVx * 0.35;
+        player.vel.z = player.vel.z * 0.65 + rawVz * 0.35;
+        const instSpeed = Math.min(14.5, Math.hypot(rawVx, rawVz));
         player.speed = player.speed * 0.72 + instSpeed * 0.28;
         player.lastPoseTime = now;
         player.pos = nextPos;
@@ -860,6 +1337,20 @@ async function main() {
             player.badge = 'admin';
           } else {
             player.badge = null;
+          }
+        }
+        if (msg.betaBadge !== undefined) {
+          if (msg.betaBadge === true) {
+            if (!player.isBetaUnlocked) {
+              sendJson(socket, {
+                type: 'room:error',
+                message: 'BETA TESTER badge requires Beta code unlock first.',
+              });
+              return;
+            }
+            player.betaBadge = true;
+          } else {
+            player.betaBadge = false;
           }
         }
         return;
@@ -949,13 +1440,61 @@ async function main() {
             }
           }
 
-          // AI runs at 1.25x (+0.25x faster than) player speed!
-          let playerMaxSpeed = 6.8;
+          // Adaptive AI Learning: record players' favorite escape perches & juke tendencies
+          for (let pIdx = 0; pIdx < room.aiMemory.perchHeat.length; pIdx++) {
+            room.aiMemory.perchHeat[pIdx] *= 0.9992;
+          }
+          for (const p of players) {
+            if (p.isLava) continue;
+            let nearestPerch = -1;
+            let nearestPerchD = 110;
+            for (let pIdx = 0; pIdx < TAG_PERCHES.length; pIdx++) {
+              const d = distSq(p.pos, TAG_PERCHES[pIdx]);
+              if (d < nearestPerchD) {
+                nearestPerchD = d;
+                nearestPerch = pIdx;
+              }
+            }
+            if (nearestPerch !== -1) {
+              room.aiMemory.perchHeat[nearestPerch] = Math.min(
+                10,
+                room.aiMemory.perchHeat[nearestPerch] + 0.045,
+              );
+            }
+            const pSpd = Math.hypot(p.vel.x, p.vel.z);
+            if (pSpd > 1.2) {
+              for (const b of activeBots) {
+                if (!b.isLava) continue;
+                const rx = p.pos.x - b.pos.x;
+                const rz = p.pos.z - b.pos.z;
+                const rDist = Math.hypot(rx, rz);
+                if (rDist > 1.0 && rDist < 11.0) {
+                  const cross = (rx * p.vel.z - rz * p.vel.x) / (rDist * pSpd);
+                  room.aiMemory.jukeBias = Math.max(
+                    -1,
+                    Math.min(1, room.aiMemory.jukeBias * 0.994 + cross * 0.018),
+                  );
+                }
+              }
+            }
+          }
+
+          let hottestPerchIdx = 0;
+          let hottestPerchScore = -1;
+          for (let pIdx = 0; pIdx < room.aiMemory.perchHeat.length; pIdx++) {
+            if (room.aiMemory.perchHeat[pIdx] > hottestPerchScore) {
+              hottestPerchScore = room.aiMemory.perchHeat[pIdx];
+              hottestPerchIdx = pIdx;
+            }
+          }
+          const lavaBotCount = activeBots.filter((b) => b.isLava).length;
+
+          // AI runs at normal 1.0x player speed!
+          let playerMaxSpeed = 6.2;
           for (const p of players) {
             if (p.speed > playerMaxSpeed) playerMaxSpeed = p.speed;
           }
-          const playerRefSpeed = Math.max(6.8, Math.min(11.5, playerMaxSpeed));
-          const aiTagSpeed = playerRefSpeed * 1.25;
+          const aiTagSpeed = Math.max(6.2, Math.min(9.5, playerMaxSpeed));
 
           for (let i = 0; i < activeBots.length; i++) {
             const bot = activeBots[i];
@@ -964,12 +1503,14 @@ async function main() {
 
             if (bot.isLava) {
               let bestD = Infinity;
+              let targetVel: Vec3 = { x: 0, y: 0, z: 0 };
               for (const p of players) {
                 if (p.isLava) continue;
                 const d = distSq(bot.pos, p.pos);
                 if (d < bestD) {
                   bestD = d;
                   goalPos = p.pos;
+                  targetVel = p.vel;
                 }
               }
               for (let j = 0; j < activeBots.length; j++) {
@@ -978,6 +1519,38 @@ async function main() {
                 if (d < bestD) {
                   bestD = d;
                   goalPos = activeBots[j].pos;
+                  targetVel = activeBots[j].vel;
+                }
+              }
+              if (goalPos) {
+                const distVal = Math.sqrt(bestD);
+                // Flanking bot cuts off the players' favorite learned escape perch when > 6.5m out
+                if (
+                  lavaBotCount >= 2 &&
+                  i % 2 === 1 &&
+                  hottestPerchScore > 0.8 &&
+                  distVal > 6.5 &&
+                  distVal < 36.0
+                ) {
+                  const hotPerch = TAG_PERCHES[hottestPerchIdx];
+                  goalPos = {
+                    x: goalPos.x * 0.58 + hotPerch.x * 0.42,
+                    y: goalPos.y * 0.58 + hotPerch.y * 0.42,
+                    z: goalPos.z * 0.58 + hotPerch.z * 0.42,
+                  };
+                } else {
+                  // Predict player trajectory + learned juke direction to counter-cut turns!
+                  const leadSec = Math.min(0.65, distVal * 0.055);
+                  const rx = goalPos.x - bot.pos.x;
+                  const rz = goalPos.z - bot.pos.z;
+                  const lenR = Math.max(1, Math.hypot(rx, rz));
+                  const latScale =
+                    distVal < 11.0 ? room.aiMemory.jukeBias * 1.45 * (1 - distVal / 11.0) : 0;
+                  goalPos = {
+                    x: goalPos.x + targetVel.x * leadSec + (-rz / lenR) * latScale,
+                    y: goalPos.y,
+                    z: goalPos.z + targetVel.z * leadSec + (rx / lenR) * latScale,
+                  };
                 }
               }
             } else {
@@ -1009,7 +1582,21 @@ async function main() {
               } else {
                 const perch = TAG_PERCHES[bot.perchIndex % TAG_PERCHES.length];
                 if (distSq(bot.pos, perch) < 9.0) {
-                  bot.perchIndex = (bot.perchIndex + 1 + i) % TAG_PERCHES.length;
+                  // Bias next perch selection toward high-survival perches learned from real players!
+                  let nextIdx = (bot.perchIndex + 1 + i) % TAG_PERCHES.length;
+                  let bestScore = -Infinity;
+                  for (let pIdx = 0; pIdx < TAG_PERCHES.length; pIdx++) {
+                    if (pIdx === bot.perchIndex) continue;
+                    const s =
+                      room.aiMemory.perchHeat[pIdx] * 1.6 +
+                      TAG_PERCHES[pIdx].y * 0.35 +
+                      Math.random() * 1.8;
+                    if (s > bestScore) {
+                      bestScore = s;
+                      nextIdx = pIdx;
+                    }
+                  }
+                  bot.perchIndex = nextIdx;
                 }
                 goalPos = TAG_PERCHES[bot.perchIndex % TAG_PERCHES.length];
               }
@@ -1033,18 +1620,34 @@ async function main() {
 
             bot.vel.y -= 15.2 * dt;
             bot.hopTimer -= dt;
-            const gh = sakuraGroundHeight(bot.pos.x, bot.pos.z) + 0.42;
-            if (bot.pos.y <= gh + 0.12 && bot.hopTimer <= 0) {
-              bot.vel.y = 4.9 + (i % 2) * 0.6;
-              bot.hopTimer = 0.36;
+            const gh0 = sakuraGroundHeight(bot.pos.x, bot.pos.z) + 0.42;
+            if (bot.pos.y <= gh0 + 0.12 && bot.hopTimer <= 0) {
+              bot.vel.y = 4.9 + (i % 2) * 0.55;
+              bot.hopTimer = 0.38;
             }
-            bot.pos.x += bot.vel.x * dt;
-            bot.pos.y += bot.vel.y * dt;
-            bot.pos.z += bot.vel.z * dt;
-            if (bot.pos.y < gh) {
-              bot.pos.y = gh;
-              bot.vel.y = 0;
+
+            const subSteps = 2;
+            const subDt = dt / subSteps;
+            for (let s = 0; s < subSteps; s++) {
+              bot.pos.x += bot.vel.x * subDt;
+              bot.pos.y += bot.vel.y * subDt;
+              bot.pos.z += bot.vel.z * subDt;
+              const obs = resolveBotTagObstacles(bot, 0.42);
+              if (obs.hitWall) {
+                // Slide sideways around wall/trunk instead of clipping through
+                const side = i % 2 === 0 ? 1 : -1;
+                const tx = -obs.nz * side;
+                const tz = obs.nx * side;
+                bot.vel.x = tx * aiTagSpeed * 0.78 + obs.nx * 0.8;
+                bot.vel.z = tz * aiTagSpeed * 0.78 + obs.nz * 0.8;
+              }
+              const gh = sakuraGroundHeight(bot.pos.x, bot.pos.z) + 0.42;
+              if (bot.pos.y < gh) {
+                bot.pos.y = gh;
+                bot.vel.y = 0;
+              }
             }
+
             const r = Math.hypot(bot.pos.x, bot.pos.z);
             if (r > 60) {
               bot.pos.x *= 60 / r;
@@ -1159,28 +1762,24 @@ async function main() {
         if (room.roundStatus === 'active') {
           const m = room.monster;
           let loudestPlayer: ServerPlayer | null = null;
-          let loudestScore = 0.42;
+          let loudestScore = 0.299;
 
           for (const p of players) {
             if (p.isLava) continue;
             const inSafeAirlock = Math.abs(p.pos.x) < 7.0 && p.pos.z > 76.0;
             if (inSafeAirlock) continue;
 
+            // Monster is blind past 5m (dSq <= 25), or 2.5m if quietly hiding in a dark room!
+            // Monster hears noise >= 0.30 (Yellow, Red, or within 2 bars of Yellow).
             const hiddenInDarkRoom =
-              isInHidingRoom(p.pos) && !p.flashlightOn && p.loudness < 0.34;
+              isInHidingRoom(p.pos) && !p.flashlightOn && p.loudness < 0.30;
             const dSq = distSq(m.pos, p.pos);
-            // If hidden quietly inside a room with flashlight OFF, monster won't sense you unless practically touching you!
-            const closenessNoise = hiddenInDarkRoom
-              ? dSq < 6.5
-                ? 0.65
-                : 0
-              : dSq < 49
-                ? 0.65
-                : p.flashlightOn && dSq < 196
-                  ? 0.55
-                  : 0;
+            const hasSight =
+              !segmentBlockedByShadowWall(m.pos.x, m.pos.z, p.pos.x, p.pos.z, 0.25) &&
+              (hiddenInDarkRoom ? dSq <= 6.25 : dSq <= 25.0);
+            const closenessNoise = hasSight ? 0.65 : 0;
             const noise = Math.max(p.loudness, closenessNoise);
-            if (noise > loudestScore) {
+            if (noise >= 0.30 && noise > loudestScore) {
               loudestScore = noise;
               loudestPlayer = p;
             }
@@ -1200,29 +1799,89 @@ async function main() {
             }
           }
 
+          // Adaptive Stalker Learning: track which hiding rooms players use across rounds!
+          for (let rIdx = 0; rIdx < HIDING_ROOMS.length; rIdx++) {
+            room.aiMemory.roomHeat[rIdx] *= 0.9994;
+          }
+          for (const p of players) {
+            if (p.isLava) continue;
+            for (let rIdx = 0; rIdx < HIDING_ROOMS.length; rIdx++) {
+              const hr = HIDING_ROOMS[rIdx];
+              if (Math.abs(p.pos.x - hr.cx) < 11.4 && Math.abs(p.pos.z - hr.cz) < 16.4) {
+                room.aiMemory.roomHeat[rIdx] = Math.min(
+                  10,
+                  room.aiMemory.roomHeat[rIdx] + (p.loudness >= 0.2 ? 0.14 : 0.055),
+                );
+                break;
+              }
+            }
+          }
+
           let goalPos: Vec3;
-          let moveSpeed = 4.6;
+          let moveSpeed = 4.4;
           const targetPlayer = m.targetId ? room.players.get(m.targetId) : null;
           if (m.alerted && targetPlayer && !targetPlayer.isLava) {
-            goalPos = nextHallwayStep(m.pos, targetPlayer.pos);
-            moveSpeed = Math.max(9.8, Math.min(13.5, Math.max(7.6, targetPlayer.speed) * 1.25));
+            // Predict corridor exit / movement direction to cut off fleeing players
+            const predX = targetPlayer.pos.x + targetPlayer.vel.x * 0.55;
+            const predZ = targetPlayer.pos.z + targetPlayer.vel.z * 0.55;
+            const predictedGoal = !segmentBlockedByShadowWall(
+              targetPlayer.pos.x,
+              targetPlayer.pos.z,
+              predX,
+              predZ,
+              0.42,
+            )
+              ? { x: predX, y: targetPlayer.pos.y, z: predZ }
+              : targetPlayer.pos;
+            goalPos = nextHallwayStep(m.pos, predictedGoal);
+            // Normal 1.0x speed
+            moveSpeed = Math.max(6.5, Math.min(9.6, Math.max(6.8, targetPlayer.speed || 0)));
           } else {
-            const patrolTarget = HALLWAY_NODES[m.patrolNode % HALLWAY_NODES.length];
-            if (distSq(m.pos, patrolTarget) < 3.0) {
-              const adj = HALLWAY_EDGES[m.patrolNode % HALLWAY_NODES.length];
-              m.patrolNode = adj[Math.floor(Math.random() * adj.length)];
+            // Check hottest learned hiding room first before random hallway patrol!
+            let hotRoomIdx = -1;
+            let bestHeat = 0.25;
+            for (let rIdx = 0; rIdx < HIDING_ROOMS.length; rIdx++) {
+              if (
+                room.aiMemory.roomHeat[rIdx] > bestHeat &&
+                now >= room.aiMemory.roomSweepCooldownUntil[rIdx]
+              ) {
+                bestHeat = room.aiMemory.roomHeat[rIdx];
+                hotRoomIdx = rIdx;
+              }
             }
-            goalPos = HALLWAY_NODES[m.patrolNode % HALLWAY_NODES.length];
+
+            if (hotRoomIdx !== -1) {
+              const hr = HIDING_ROOMS[hotRoomIdx];
+              const roomCenter = { x: hr.cx, y: 1.5, z: hr.cz };
+              if (distSq(m.pos, roomCenter) < 20.0) {
+                room.aiMemory.roomSweepCooldownUntil[hotRoomIdx] = now + 14_000;
+              }
+              goalPos = nextHallwayStep(m.pos, roomCenter);
+            } else {
+              const patrolTarget = HALLWAY_NODES[m.patrolNode % HALLWAY_NODES.length];
+              if (distSq(m.pos, patrolTarget) < 3.0) {
+                const adj = HALLWAY_EDGES[m.patrolNode % HALLWAY_NODES.length];
+                m.patrolNode = adj[Math.floor(Math.random() * adj.length)];
+              }
+              goalPos = HALLWAY_NODES[m.patrolNode % HALLWAY_NODES.length];
+            }
           }
 
           const dx = goalPos.x - m.pos.x;
           const dz = goalPos.z - m.pos.z;
           const dist = Math.hypot(dx, dz);
           if (dist > 0.2) {
-            const step = Math.min(dist, moveSpeed * dt);
-            m.pos.x += (dx / dist) * step;
-            m.pos.y = 1.5;
-            m.pos.z += (dz / dist) * step;
+            const subSteps = 3;
+            const subStep = Math.min(dist, moveSpeed * dt) / subSteps;
+            const vx = dx / dist;
+            const vz = dz / dist;
+            for (let s = 0; s < subSteps; s++) {
+              m.pos.x += vx * subStep;
+              m.pos.y = 1.5;
+              m.pos.z += vz * subStep;
+              resolveCircleAgainstShadowWalls(m.pos, 0.56);
+              m.pos.z = Math.min(62.2, m.pos.z);
+            }
             m.yaw = Math.atan2(-dx, -dz);
           }
 

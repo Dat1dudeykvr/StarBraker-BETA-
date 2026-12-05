@@ -55,6 +55,8 @@ const _probeNormal = new THREE.Vector3();
 const _probeContact = new THREE.Vector3();
 const _whiskerPos = new THREE.Vector3();
 const _scratchOff = new THREE.Vector3();
+const _predGoal = new THREE.Vector3();
+const _hotCenter = new THREE.Vector3();
 
 // Huge 176m x 176m Shadow Hunt corridor + 6 doorway + 6 hiding-room navigation graph
 // Matches server.ts & world.ts haunted labyrinth layout!
@@ -114,24 +116,223 @@ function linkHallwayNodes(a: number, b: number) {
   }
 })();
 
+interface ShadowAabb {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+const SHADOW_WALL_AABBS: ShadowAabb[] = (() => {
+  const walls: ShadowAabb[] = [];
+  const pushRect = (cx: number, cz: number, w: number, d: number) => {
+    walls.push({ minX: cx - w * 0.5, maxX: cx + w * 0.5, minZ: cz - d * 0.5, maxZ: cz + d * 0.5 });
+  };
+
+  pushRect(0, -63.1, 128.0, 1.0);
+  pushRect(-63.1, 0, 1.0, 128.0);
+  pushRect(63.1, 0, 1.0, 128.0);
+  pushRect(-32.85, 63.1, 60.5, 1.0);
+  pushRect(32.85, 63.1, 60.5, 1.0);
+  pushRect(-3.0, 69.5, 0.8, 13.0);
+  pushRect(3.0, 69.5, 0.8, 13.0);
+
+  const colCenters = [-45, -15, 15, 45];
+  const rowCenters = [40, 0, -40];
+  const blockW = 24.8;
+  const blockD = 34.8;
+  const wallT = 0.7;
+  const doorW = 4.6;
+  const hidingCfg = new Map<string, { w: boolean; e: boolean; s: boolean; n: boolean }>([
+    ['0,0', { w: true, e: false, s: true, n: false }],
+    ['2,0', { w: true, e: false, s: true, n: false }],
+    ['1,1', { w: false, e: true, s: false, n: true }],
+    ['3,1', { w: true, e: false, s: false, n: true }],
+    ['0,2', { w: false, e: true, s: true, n: false }],
+    ['2,2', { w: true, e: false, s: true, n: false }],
+  ]);
+
+  for (let r = 0; r < rowCenters.length; r++) {
+    for (let c = 0; c < colCenters.length; c++) {
+      const cx = colCenters[c];
+      const cz = rowCenters[r];
+      const cfg = hidingCfg.get(`${c},${r}`);
+      if (!cfg) {
+        pushRect(cx, cz, blockW, blockD);
+        continue;
+      }
+      const hw = blockW * 0.5;
+      const hd = blockD * 0.5;
+      const segD = (blockD - doorW) * 0.5;
+      const segW = (blockW - doorW) * 0.5;
+
+      if (cfg.w) {
+        pushRect(cx - hw + wallT * 0.5, cz - (doorW * 0.5 + segD * 0.5), wallT, segD);
+        pushRect(cx - hw + wallT * 0.5, cz + (doorW * 0.5 + segD * 0.5), wallT, segD);
+      } else {
+        pushRect(cx - hw + wallT * 0.5, cz, wallT, blockD);
+      }
+      if (cfg.e) {
+        pushRect(cx + hw - wallT * 0.5, cz - (doorW * 0.5 + segD * 0.5), wallT, segD);
+        pushRect(cx + hw - wallT * 0.5, cz + (doorW * 0.5 + segD * 0.5), wallT, segD);
+      } else {
+        pushRect(cx + hw - wallT * 0.5, cz, wallT, blockD);
+      }
+      if (cfg.n) {
+        pushRect(cx - (doorW * 0.5 + segW * 0.5), cz - hd + wallT * 0.5, segW, wallT);
+        pushRect(cx + (doorW * 0.5 + segW * 0.5), cz - hd + wallT * 0.5, segW, wallT);
+      } else {
+        pushRect(cx, cz - hd + wallT * 0.5, blockW, wallT);
+      }
+      if (cfg.s) {
+        pushRect(cx - (doorW * 0.5 + segW * 0.5), cz + hd - wallT * 0.5, segW, wallT);
+        pushRect(cx + (doorW * 0.5 + segW * 0.5), cz + hd - wallT * 0.5, segW, wallT);
+      } else {
+        pushRect(cx, cz + hd - wallT * 0.5, blockW, wallT);
+      }
+
+      pushRect(cx - 6.5, cz - 10.2, 4.8, 1.4);
+      pushRect(cx + 6.5, cz + 10.2, 4.8, 1.4);
+      pushRect(cx - 7.5, cz + 8.5, 2.4, 2.4);
+      pushRect(cx + 7.2, cz - 8.5, 2.2, 2.2);
+      pushRect(cx - 4.2, cz - 2.5, 1.5, 1.5);
+      pushRect(cx + 4.2, cz + 2.5, 1.5, 1.5);
+    }
+  }
+  return walls;
+})();
+
+function segmentIntersectsRectXZ(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  rect: ShadowAabb,
+  pad: number,
+): boolean {
+  const minX = rect.minX - pad;
+  const maxX = rect.maxX + pad;
+  const minZ = rect.minZ - pad;
+  const maxZ = rect.maxZ + pad;
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dz = bz - az;
+
+  const clip = (p: number, q: number): boolean => {
+    if (Math.abs(p) < 1e-8) return q >= 0;
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+
+  if (
+    clip(-dx, ax - minX) &&
+    clip(dx, maxX - ax) &&
+    clip(-dz, az - minZ) &&
+    clip(dz, maxZ - az)
+  ) {
+    return t0 <= t1;
+  }
+  return false;
+}
+
+function segmentBlockedByShadowWall(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  pad = 0.42,
+): boolean {
+  for (let i = 0; i < SHADOW_WALL_AABBS.length; i++) {
+    if (segmentIntersectsRectXZ(ax, az, bx, bz, SHADOW_WALL_AABBS[i], pad)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveCircleAgainstShadowWalls(pos: THREE.Vector3, radius: number): boolean {
+  let hitAny = false;
+  const rSq = radius * radius;
+  for (let iter = 0; iter < 2; iter++) {
+    for (let i = 0; i < SHADOW_WALL_AABBS.length; i++) {
+      const b = SHADOW_WALL_AABBS[i];
+      const cx = Math.max(b.minX, Math.min(b.maxX, pos.x));
+      const cz = Math.max(b.minZ, Math.min(b.maxZ, pos.z));
+      const dx = pos.x - cx;
+      const dz = pos.z - cz;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < rSq) {
+        hitAny = true;
+        if (dSq > 1e-8) {
+          const dist = Math.sqrt(dSq);
+          const pen = radius - dist;
+          pos.x += (dx / dist) * pen;
+          pos.z += (dz / dist) * pen;
+        } else {
+          const dLeft = Math.abs(pos.x - b.minX);
+          const dRight = Math.abs(b.maxX - pos.x);
+          const dTop = Math.abs(pos.z - b.minZ);
+          const dBot = Math.abs(b.maxZ - pos.z);
+          const m = Math.min(dLeft, dRight, dTop, dBot);
+          if (m === dLeft) pos.x = b.minX - radius;
+          else if (m === dRight) pos.x = b.maxX + radius;
+          else if (m === dTop) pos.z = b.minZ - radius;
+          else pos.z = b.maxZ + radius;
+        }
+      }
+    }
+  }
+  return hitAny;
+}
+
 function nextHallwayStep(fromPos: THREE.Vector3, goalPos: THREE.Vector3): THREE.Vector3 {
-  let startNode = 0;
-  let goalNode = 0;
-  let minS = Infinity;
-  let minG = Infinity;
+  if (!segmentBlockedByShadowWall(fromPos.x, fromPos.z, goalPos.x, goalPos.z, 0.52)) {
+    return goalPos;
+  }
+
+  let startNode = -1;
+  let goalNode = -1;
+  let minVisS = Infinity;
+  let minVisG = Infinity;
+  let fallbackS = 0;
+  let fallbackG = 0;
+  let minAnyS = Infinity;
+  let minAnyG = Infinity;
+
   for (let i = 0; i < HALLWAY_NODES.length; i++) {
-    const ds = fromPos.distanceToSquared(HALLWAY_NODES[i]);
-    if (ds < minS) {
-      minS = ds;
+    const node = HALLWAY_NODES[i];
+    const ds = fromPos.distanceToSquared(node);
+    if (ds < minAnyS) {
+      minAnyS = ds;
+      fallbackS = i;
+    }
+    if (ds < minVisS && !segmentBlockedByShadowWall(fromPos.x, fromPos.z, node.x, node.z, 0.36)) {
+      minVisS = ds;
       startNode = i;
     }
-    const dg = goalPos.distanceToSquared(HALLWAY_NODES[i]);
-    if (dg < minG) {
-      minG = dg;
+
+    const dg = goalPos.distanceToSquared(node);
+    if (dg < minAnyG) {
+      minAnyG = dg;
+      fallbackG = i;
+    }
+    if (dg < minVisG && !segmentBlockedByShadowWall(goalPos.x, goalPos.z, node.x, node.z, 0.36)) {
+      minVisG = dg;
       goalNode = i;
     }
   }
-  if (startNode === goalNode) return goalPos;
+
+  if (startNode === -1) startNode = fallbackS;
+  if (goalNode === -1) goalNode = fallbackG;
+  if (startNode === goalNode) return HALLWAY_NODES[startNode];
 
   const visited = new Array<boolean>(HALLWAY_NODES.length).fill(false);
   const parent = new Array<number>(HALLWAY_NODES.length).fill(-1);
@@ -252,6 +453,15 @@ export class BotManager {
   private monsterRoarCooldown = 0;
   private monsterWisps: THREE.Mesh[] = [];
   private monsterTwitchTime = 0;
+
+  // Persistent Adaptive AI Learning across rounds (learns player perches, rooms & juke side!)
+  private trackedPlayerVel = new THREE.Vector3();
+  private prevTrackedPlayerPos = new THREE.Vector3();
+  private hasTrackedPlayerPos = false;
+  private perchHeat: number[] = new Array<number>(16).fill(0);
+  private roomHeat: number[] = new Array<number>(HIDING_ROOMS.length).fill(0);
+  private roomSweepCooldown: number[] = new Array<number>(HIDING_ROOMS.length).fill(0);
+  private playerJukeBias = 0;
 
   constructor(scene: THREE.Scene, furTexture?: THREE.Texture) {
     // Normal AI Stars: strictly NO shirt and NO badge!
@@ -589,16 +799,42 @@ export class BotManager {
 
     // Safe Airlock at Z > 76 in the 176m Shadow Hunt facility
     const inSafeHub = Math.abs(playerPos.x) < 7.0 && playerPos.z > 76.0;
+
+    // Learn player velocity & which hiding rooms the player frequents across rounds
+    if (clampedDt > 0.001) {
+      if (!this.hasTrackedPlayerPos) {
+        this.prevTrackedPlayerPos.copy(playerPos);
+        this.hasTrackedPlayerPos = true;
+      } else {
+        const vx = THREE.MathUtils.clamp((playerPos.x - this.prevTrackedPlayerPos.x) / clampedDt, -13, 13);
+        const vz = THREE.MathUtils.clamp((playerPos.z - this.prevTrackedPlayerPos.z) / clampedDt, -13, 13);
+        this.trackedPlayerVel.x = this.trackedPlayerVel.x * 0.68 + vx * 0.32;
+        this.trackedPlayerVel.z = this.trackedPlayerVel.z * 0.68 + vz * 0.32;
+        this.prevTrackedPlayerPos.copy(playerPos);
+      }
+    }
+    for (let rIdx = 0; rIdx < HIDING_ROOMS.length; rIdx++) {
+      this.roomHeat[rIdx] *= Math.max(0.95, 1 - clampedDt * 0.012);
+      this.roomSweepCooldown[rIdx] = Math.max(0, this.roomSweepCooldown[rIdx] - clampedDt);
+      const hr = HIDING_ROOMS[rIdx];
+      if (!playerCaught && Math.abs(playerPos.x - hr.cx) < 11.4 && Math.abs(playerPos.z - hr.cz) < 16.4) {
+        this.roomHeat[rIdx] = Math.min(10, this.roomHeat[rIdx] + clampedDt * (playerLoudness >= 0.2 ? 1.8 : 0.75));
+      }
+    }
+
     const distToPlayer = this.monsterPos.distanceTo(playerPos);
     const hidingInDarkRoom =
-      world.isInHidingRoom(playerPos) && !playerFlashlightOn && playerLoudness < 0.34;
+      world.isInHidingRoom(playerPos) && !playerFlashlightOn && playerLoudness < 0.30;
 
-    // Hearing, Flashlight Beam Spot & Proximity Detection
+    // Monster is blind past 5m (or 2.5m if quietly hidden inside dark room) and hears loudness >= 0.30 (within 2 bars of yellow, yellow, or red!)
+    const canSeePlayer =
+      !segmentBlockedByShadowWall(this.monsterPos.x, this.monsterPos.z, playerPos.x, playerPos.z, 0.25) &&
+      (hidingInDarkRoom ? distToPlayer <= 2.5 : distToPlayer <= 5.0);
+
     const heardNoise =
       !playerCaught &&
       !inSafeHub &&
-      (playerLoudness >= 0.42 ||
-        (!hidingInDarkRoom && (distToPlayer < 8.5 || (playerFlashlightOn && distToPlayer < 17.5))));
+      (playerLoudness >= 0.30 || canSeePlayer);
 
     if (heardNoise) {
       if (!this.monsterAlerted && this.monsterRoarCooldown <= 0) {
@@ -616,13 +852,47 @@ export class BotManager {
 
     let navGoal: THREE.Vector3;
     if (this.monsterAlerted && !playerCaught && !inSafeHub) {
-      navGoal = nextHallwayStep(this.monsterPos, playerPos);
+      // Predict corridor exit / movement direction to cut off escaping player
+      _predGoal.set(
+        playerPos.x + this.trackedPlayerVel.x * 0.55,
+        playerPos.y,
+        playerPos.z + this.trackedPlayerVel.z * 0.55,
+      );
+      const goal = !segmentBlockedByShadowWall(
+        playerPos.x,
+        playerPos.z,
+        _predGoal.x,
+        _predGoal.z,
+        0.42,
+      )
+        ? _predGoal
+        : playerPos;
+      navGoal = nextHallwayStep(this.monsterPos, goal);
     } else {
-      const p = HALLWAY_NODES[this.monsterPatrolIndex % HALLWAY_NODES.length];
-      if (this.monsterPos.distanceTo(p) < 3.0) {
-        this.monsterPatrolIndex = (this.monsterPatrolIndex + 1) % HALLWAY_NODES.length;
+      // Patrol learned hot hiding rooms first before random hallway walks!
+      let hotRoomIdx = -1;
+      let bestHeat = 0.25;
+      for (let rIdx = 0; rIdx < HIDING_ROOMS.length; rIdx++) {
+        if (this.roomHeat[rIdx] > bestHeat && this.roomSweepCooldown[rIdx] <= 0) {
+          bestHeat = this.roomHeat[rIdx];
+          hotRoomIdx = rIdx;
+        }
       }
-      navGoal = HALLWAY_NODES[this.monsterPatrolIndex % HALLWAY_NODES.length];
+      if (hotRoomIdx !== -1) {
+        const hr = HIDING_ROOMS[hotRoomIdx];
+        _hotCenter.set(hr.cx, 1.5, hr.cz);
+        if (this.monsterPos.distanceToSquared(_hotCenter) < 20.0) {
+          this.roomSweepCooldown[hotRoomIdx] = 14.0;
+        }
+        navGoal = nextHallwayStep(this.monsterPos, _hotCenter);
+      } else {
+        const p = HALLWAY_NODES[this.monsterPatrolIndex % HALLWAY_NODES.length];
+        if (this.monsterPos.distanceTo(p) < 3.0) {
+          const adj = HALLWAY_EDGES[this.monsterPatrolIndex % HALLWAY_NODES.length];
+          this.monsterPatrolIndex = adj[Math.floor(Math.random() * adj.length)];
+        }
+        navGoal = HALLWAY_NODES[this.monsterPatrolIndex % HALLWAY_NODES.length];
+      }
     }
 
     _toTarget.copy(navGoal).sub(this.monsterPos);
@@ -641,29 +911,36 @@ export class BotManager {
 
     this.monsterVel.y -= 15.2 * clampedDt;
     const gh = world.groundHeightAt(this.monsterPos.x, this.monsterPos.z);
-    const canPush = this.monsterGrounded || this.monsterPos.y - 0.55 <= gh + 0.25;
+    const canPush = this.monsterGrounded || this.monsterPos.y - 0.56 <= gh + 0.25;
 
-    // Shadow Stalker hunts at 1.25x player speed (+0.25x faster than you!)
-    const refPlayerSpd = Math.max(7.6, Math.min(11.5, playerSpeed));
-    const chaseSpeed = this.monsterAlerted ? refPlayerSpd * 1.25 : 4.4;
+    // Shadow Stalker hunts at normal 1.0x player speed
+    const refPlayerSpd = Math.max(6.5, Math.min(9.6, playerSpeed));
+    const chaseSpeed = this.monsterAlerted ? refPlayerSpd : 4.4;
 
     if (canPush && this.monsterHopTimer <= 0) {
       this.monsterVel.x = _fwd.x * chaseSpeed;
       this.monsterVel.z = _fwd.z * chaseSpeed;
-      this.monsterVel.y = this.monsterAlerted ? 3.8 : 2.9;
-      this.monsterHopTimer = this.monsterAlerted ? 0.24 : 0.42;
+      this.monsterVel.y = this.monsterAlerted ? 3.2 : 2.6;
+      this.monsterHopTimer = this.monsterAlerted ? 0.26 : 0.42;
     } else if (!canPush) {
       this.monsterVel.x = THREE.MathUtils.lerp(this.monsterVel.x, _fwd.x * chaseSpeed, clampedDt * 5.0);
       this.monsterVel.z = THREE.MathUtils.lerp(this.monsterVel.z, _fwd.z * chaseSpeed, clampedDt * 5.0);
     }
 
-    this.monsterPos.addScaledVector(this.monsterVel, clampedDt);
     this.monsterGrounded = false;
-    const mHit = world.resolveSphere(this.monsterPos, 0.52, _botNormal, _botContact);
-    if (mHit.hit) {
-      if (_botNormal.y > 0.45) this.monsterGrounded = true;
-      const vn = this.monsterVel.dot(_botNormal);
-      if (vn < 0) this.monsterVel.addScaledVector(_botNormal, -vn);
+    const subSteps = 3;
+    const subDt = clampedDt / subSteps;
+    for (let s = 0; s < subSteps; s++) {
+      this.monsterPos.addScaledVector(this.monsterVel, subDt);
+      const mHit = world.resolveSphere(this.monsterPos, 0.56, _botNormal, _botContact);
+      if (mHit.hit) {
+        if (_botNormal.y > 0.45) this.monsterGrounded = true;
+        const vn = this.monsterVel.dot(_botNormal);
+        if (vn < 0) this.monsterVel.addScaledVector(_botNormal, -vn);
+      }
+      resolveCircleAgainstShadowWalls(this.monsterPos, 0.56);
+      this.monsterPos.y = Math.max(0.56, Math.min(2.5, this.monsterPos.y));
+      this.monsterPos.z = Math.min(62.2, this.monsterPos.z);
     }
 
     if (!playerCaught && !inSafeHub && this.monsterAttackCooldown <= 0 && this.monsterPos.distanceTo(playerPos) < 1.75) {
@@ -730,9 +1007,54 @@ export class BotManager {
     if (!this.visible) return;
     const clampedDt = Math.min(dt, 0.045);
     const perches = world.aiPerches;
-    // AI Stars move 0.25x faster than player speed (1.25x)!
-    const refPlayerSpeed = Math.max(6.8, Math.min(11.5, playerSpeed));
-    const tagAiSpeed = refPlayerSpeed * 1.25;
+    // AI Stars move at normal 1.0x player speed
+    const tagAiSpeed = Math.max(6.2, Math.min(9.5, playerSpeed));
+
+    // Adaptive AI Learning: track player velocity, favorite perches & juke tendencies
+    if (clampedDt > 0.001) {
+      if (!this.hasTrackedPlayerPos) {
+        this.prevTrackedPlayerPos.copy(playerPos);
+        this.hasTrackedPlayerPos = true;
+      } else {
+        const vx = THREE.MathUtils.clamp((playerPos.x - this.prevTrackedPlayerPos.x) / clampedDt, -13, 13);
+        const vz = THREE.MathUtils.clamp((playerPos.z - this.prevTrackedPlayerPos.z) / clampedDt, -13, 13);
+        this.trackedPlayerVel.x = this.trackedPlayerVel.x * 0.68 + vx * 0.32;
+        this.trackedPlayerVel.z = this.trackedPlayerVel.z * 0.68 + vz * 0.32;
+        this.prevTrackedPlayerPos.copy(playerPos);
+      }
+    }
+
+    let hottestPerchIdx = 0;
+    let hottestPerchScore = -1;
+    for (let p = 0; p < perches.length && p < this.perchHeat.length; p++) {
+      this.perchHeat[p] *= Math.max(0.95, 1 - clampedDt * 0.015);
+      if (tagActive && !playerIsLava && playerPos.distanceToSquared(perches[p]) < 110) {
+        this.perchHeat[p] = Math.min(10, this.perchHeat[p] + clampedDt * 0.9);
+      }
+      if (this.perchHeat[p] > hottestPerchScore) {
+        hottestPerchScore = this.perchHeat[p];
+        hottestPerchIdx = p;
+      }
+    }
+
+    const pSpd = Math.hypot(this.trackedPlayerVel.x, this.trackedPlayerVel.z);
+    if (tagActive && !playerIsLava && pSpd > 1.2) {
+      for (let b = 0; b < this.bots.length; b++) {
+        if (!this.bots[b].isLava) continue;
+        const rx = playerPos.x - this.bots[b].pos.x;
+        const rz = playerPos.z - this.bots[b].pos.z;
+        const rDist = Math.hypot(rx, rz);
+        if (rDist > 1.0 && rDist < 11.0) {
+          const cross = (rx * this.trackedPlayerVel.z - rz * this.trackedPlayerVel.x) / (rDist * pSpd);
+          this.playerJukeBias = THREE.MathUtils.clamp(
+            this.playerJukeBias * 0.985 + cross * clampedDt * 0.45,
+            -1,
+            1,
+          );
+        }
+      }
+    }
+    const lavaBotCount = this.bots.filter((b) => b.isLava).length;
 
     for (let i = 0; i < this.bots.length; i++) {
       const bot = this.bots[i];
@@ -741,6 +1063,8 @@ export class BotManager {
       bot.perchTimer -= clampedDt;
 
       let targetPos: THREE.Vector3 | null = null;
+      let targetingPlayer = false;
+      let targetVelRef: THREE.Vector3 | null = null;
       let flee = false;
 
       if (tagActive) {
@@ -751,6 +1075,8 @@ export class BotManager {
             if (d < bestDist) {
               bestDist = d;
               targetPos = playerPos;
+              targetingPlayer = true;
+              targetVelRef = this.trackedPlayerVel;
             }
           }
           for (let j = 0; j < this.bots.length; j++) {
@@ -759,6 +1085,8 @@ export class BotManager {
             if (d < bestDist) {
               bestDist = d;
               targetPos = this.bots[j].pos;
+              targetingPlayer = false;
+              targetVelRef = this.bots[j].vel;
             }
           }
         } else {
@@ -783,7 +1111,7 @@ export class BotManager {
         }
       }
 
-      // Upgraded Graph Wayfinder + Whisker Obstacle Steering
+      // Upgraded Graph Wayfinder + Learned Counter-Intercept + Whisker Obstacle Steering
       let navGoal: THREE.Vector3 | null = targetPos;
       let desiredClimbHeight = 0;
 
@@ -803,7 +1131,8 @@ export class BotManager {
               const perch = perches[p];
               const distFromThreat = perch.distanceTo(targetPos);
               const distFromBot = perch.distanceTo(bot.pos);
-              const score = distFromThreat * 1.2 + perch.y * 1.35 - distFromBot * 0.4;
+              const learnedBonus = (this.perchHeat[p] ?? 0) * 2.2;
+              const score = distFromThreat * 1.2 + perch.y * 1.35 + learnedBonus - distFromBot * 0.4;
               if (score > bestScore) {
                 bestScore = score;
                 bestIdx = p;
@@ -828,7 +1157,36 @@ export class BotManager {
             navGoal = computeNextWaypointOnGraph(bot.pos, escapePerch, perches);
           }
         } else if (targetPos) {
-          navGoal = computeNextWaypointOnGraph(bot.pos, targetPos, perches);
+          const distToTgt = bot.pos.distanceTo(targetPos);
+          if (
+            targetingPlayer &&
+            lavaBotCount >= 2 &&
+            i % 2 === 1 &&
+            hottestPerchScore > 0.75 &&
+            distToTgt > 6.5 &&
+            distToTgt < 36.0
+          ) {
+            // Flanking Lava bot cuts off the player's learned favorite escape perch!
+            const hotPerch = perches[hottestPerchIdx % perches.length];
+            _predGoal.copy(targetPos).multiplyScalar(0.56).addScaledVector(hotPerch, 0.44);
+          } else if (targetVelRef) {
+            const leadSec = Math.min(0.65, distToTgt * 0.055);
+            const rx = targetPos.x - bot.pos.x;
+            const rz = targetPos.z - bot.pos.z;
+            const lenR = Math.max(1, Math.hypot(rx, rz));
+            const latScale =
+              targetingPlayer && distToTgt < 11.0
+                ? this.playerJukeBias * 1.45 * (1 - distToTgt / 11.0)
+                : 0;
+            _predGoal.set(
+              targetPos.x + targetVelRef.x * leadSec + (-rz / lenR) * latScale,
+              targetPos.y,
+              targetPos.z + targetVelRef.z * leadSec + (rx / lenR) * latScale,
+            );
+          } else {
+            _predGoal.copy(targetPos);
+          }
+          navGoal = computeNextWaypointOnGraph(bot.pos, _predGoal, perches);
         }
       }
 
@@ -911,33 +1269,40 @@ export class BotManager {
         bot.vel.z = THREE.MathUtils.lerp(bot.vel.z, airTargetVz, clampedDt * 3.4);
       }
 
-      bot.pos.addScaledVector(bot.vel, clampedDt);
-
-      const radial = Math.hypot(bot.pos.x, bot.pos.z);
-      if (radial > 62.0) {
-        const nx = -bot.pos.x / radial;
-        const nz = -bot.pos.z / radial;
-        bot.pos.x = -nx * 62.0;
-        bot.pos.z = -nz * 62.0;
-        bot.yaw = Math.atan2(-nx, -nz);
-      }
-
       bot.grounded = false;
-      const hit = world.resolveSphere(bot.pos, 0.38, _botNormal, _botContact);
-      if (hit.hit) {
-        if (_botNormal.y > 0.45) {
-          bot.grounded = true;
+      const subSteps = 3;
+      const subDt = clampedDt / subSteps;
+      for (let s = 0; s < subSteps; s++) {
+        bot.pos.addScaledVector(bot.vel, subDt);
+
+        const radial = Math.hypot(bot.pos.x, bot.pos.z);
+        if (radial > 62.0) {
+          const nx = -bot.pos.x / radial;
+          const nz = -bot.pos.z / radial;
+          bot.pos.x = -nx * 62.0;
+          bot.pos.z = -nz * 62.0;
+          bot.yaw = Math.atan2(-nx, -nz);
         }
-        const vn = bot.vel.dot(_botNormal);
-        if (vn < 0) {
-          bot.vel.addScaledVector(_botNormal, -vn);
-        }
-        if (Math.abs(_botNormal.y) < 0.55 && bot.vaultCooldown <= 0) {
-          bot.vel.y = Math.max(bot.vel.y, 7.6);
-          bot.vel.x = _fwd.x * activeSpeed * 0.85 + _botNormal.x * 1.4;
-          bot.vel.z = _fwd.z * activeSpeed * 0.85 + _botNormal.z * 1.4;
-          bot.vaultCooldown = 0.26;
-          bot.hopTimer = 0.22;
+
+        const hit = world.resolveSphere(bot.pos, 0.42, _botNormal, _botContact);
+        if (hit.hit) {
+          if (_botNormal.y > 0.45) {
+            bot.grounded = true;
+          }
+          const vn = bot.vel.dot(_botNormal);
+          if (vn < 0) {
+            bot.vel.addScaledVector(_botNormal, -vn);
+          }
+          if (Math.abs(_botNormal.y) < 0.55 && bot.vaultCooldown <= 0) {
+            // Slide cleanly around solid walls/trees instead of vault-clipping through them
+            const side = i % 2 === 0 ? 1 : -1;
+            const tx = -_botNormal.z * side;
+            const tz = _botNormal.x * side;
+            bot.vel.x = tx * activeSpeed * 0.72 + _botNormal.x * 1.1;
+            bot.vel.z = tz * activeSpeed * 0.72 + _botNormal.z * 1.1;
+            bot.yaw = Math.atan2(-bot.vel.x, -bot.vel.z);
+            bot.vaultCooldown = 0.24;
+          }
         }
       }
 

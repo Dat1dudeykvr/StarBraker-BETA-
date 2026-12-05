@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Award,
   Check,
   Copy,
   Download,
@@ -30,6 +31,7 @@ interface GameHudProps {
   onJoinRoom: (roomId: string) => void;
   onChangeVrUsername: (name: string) => void;
   onSubmitAdminPasscode: (passcode: string, isClaim: boolean) => Promise<{ ok: boolean; error?: string }>;
+  onSubmitBetaCode: (code: string, isClaim: boolean) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export const GameHud: React.FC<GameHudProps> = ({
@@ -45,6 +47,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onJoinRoom,
   onChangeVrUsername,
   onSubmitAdminPasscode,
+  onSubmitBetaCode,
 }) => {
   const [roomInput, setRoomInput] = useState(hud.roomId);
   const [vrNameInput, setVrNameInput] = useState(hud.vrUsername);
@@ -54,6 +57,10 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [adminCode, setAdminCode] = useState('');
   const [adminError, setAdminError] = useState<string | null>(null);
   const [adminBusy, setAdminBusy] = useState(false);
+  const [showBetaDrawer, setShowBetaDrawer] = useState(false);
+  const [betaCode, setBetaCode] = useState('');
+  const [betaError, setBetaError] = useState<string | null>(null);
+  const [betaBusy, setBetaBusy] = useState(false);
 
   useEffect(() => {
     setRoomInput(hud.roomId);
@@ -90,6 +97,21 @@ export const GameHud: React.FC<GameHudProps> = ({
     }
   };
 
+  const handleBetaSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!betaCode.trim()) return;
+    setBetaBusy(true);
+    setBetaError(null);
+    const result = await onSubmitBetaCode(betaCode, !hud.betaClaimed);
+    setBetaBusy(false);
+    if (!result.ok) {
+      setBetaError(result.error || 'Could not unlock BETA TESTER badge');
+    } else {
+      setBetaCode('');
+      setShowBetaDrawer(false);
+    }
+  };
+
   const formatTime = (sec: number) => {
     const s = Math.max(0, sec);
     const m = Math.floor(s / 60);
@@ -118,9 +140,14 @@ export const GameHud: React.FC<GameHudProps> = ({
                 AdMiN
               </span>
             )}
-            {hud.shirt === 'beta_tester' && (
-              <span className="border border-white/60 bg-red-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+            {hud.betaBadge && (
+              <span className="border border-white bg-red-600 px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-white">
                 BETA TESTER
+              </span>
+            )}
+            {hud.shirt === 'beta_tester' && (
+              <span className="border border-white/60 bg-red-700/80 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                BETA SHIRT
               </span>
             )}
           </div>
@@ -220,15 +247,34 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </h2>
                 <p className="mt-0.5 text-xs text-stone-300">
                   Stars Online: {1 + hud.mpRemoteCount}/10 · Total On Game: {hud.totalOnlinePlayers} ·{' '}
-                  {hud.mode === 'shadow_hunt' ? 'Shadow Hunt (No Timer · Hide In Rooms)' : 'Tag (Japan · 2:00 Timer · AI Max 10)'}
+                  {hud.mode === 'shadow_hunt' ? 'Shadow Hunt' : 'Tag'}
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setShowAdminDrawer((prev) => !prev)}
+                  onClick={() => {
+                    setShowBetaDrawer((prev) => !prev);
+                    setShowAdminDrawer(false);
+                  }}
+                  title="BETA TESTER Badge Code"
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-medium cursor-pointer shrink-0 ${
+                    hud.isBetaUnlocked
+                      ? 'border-white bg-red-600 text-white'
+                      : 'border-red-400/35 bg-red-950/40 text-red-200 hover:bg-red-900/50'
+                  }`}
+                >
+                  <Award className="h-3.5 w-3.5" />
+                  <span>Beta</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAdminDrawer((prev) => !prev);
+                    setShowBetaDrawer(false);
+                  }}
                   title="Owner Admin Unlock"
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer shrink-0 ${
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-medium cursor-pointer shrink-0 ${
                     hud.isAdmin
                       ? 'border-white bg-black text-white'
                       : 'border-white/15 bg-white/5 text-stone-200 hover:bg-white/10'
@@ -240,7 +286,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowStorePics((prev) => !prev)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-stone-200 hover:bg-white/10 cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1.5 text-xs font-medium text-stone-200 hover:bg-white/10 cursor-pointer shrink-0"
                 >
                   <ImageIcon className="h-3.5 w-3.5 text-emerald-300" />
                   <span>{showStorePics ? 'Back' : 'Pics'}</span>
@@ -248,13 +294,49 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleCopyInvite()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-white/10 cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1.5 text-xs font-medium text-amber-300 hover:bg-white/10 cursor-pointer shrink-0"
                 >
                   {copiedLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   <span>{copiedLink ? 'Copied' : 'Invite'}</span>
                 </button>
               </div>
             </div>
+
+            {showBetaDrawer && (
+              <form
+                onSubmit={(e) => void handleBetaSubmit(e)}
+                className="mt-3 rounded-xl border border-red-500/40 bg-red-950/45 p-3 space-y-2"
+              >
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-white">
+                    {hud.isBetaUnlocked
+                      ? 'BETA TESTER Badge Unlocked! Toggle it anytime inside Start Hub.'
+                      : hud.betaClaimed
+                        ? 'Enter BETA TESTER Badge Code'
+                        : 'Set Secret BETA TESTER Badge Code (1st Time)'}
+                  </span>
+                </div>
+                {!hud.isBetaUnlocked && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={betaCode}
+                      onChange={(e) => setBetaCode(e.target.value)}
+                      placeholder={hud.betaClaimed ? 'Enter Beta code...' : 'Create Beta code (4+ chars)'}
+                      className="w-full rounded-lg border border-red-400/35 bg-black/70 px-3 py-1.5 text-xs text-white focus:border-red-400 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={betaBusy}
+                      className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-500 cursor-pointer shrink-0"
+                    >
+                      {betaBusy ? '...' : hud.betaClaimed ? 'Unlock' : 'Claim'}
+                    </button>
+                  </div>
+                )}
+                {betaError && <p className="text-[11px] text-red-300">{betaError}</p>}
+              </form>
+            )}
 
             {showAdminDrawer && (
               <form
@@ -450,7 +532,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     <span className="text-stone-400">
                       {hud.mode === 'shadow_hunt'
                         ? ' · Hide in dark rooms (Light OFF [A])'
-                        : ' · Players replace 1 AI up to 10 Stars'}
+                        : ' · 3D Spatial Voice'}
                     </span>
                   </div>
                   <button
@@ -499,6 +581,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                         )}
                         <span>
                           {p.badge === 'admin' ? '[AdMiN] ' : ''}
+                          {p.betaBadge ? '[BETA] ' : ''}
                           {p.name}
                           {p.isSelf ? ' (You)' : ''}
                           {p.isLava ? ' · LAVA' : ''}
@@ -529,7 +612,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
 
                 <p className="text-center text-[11px] text-stone-400">
-                  Right [A] = Flashlight · Left [Y]/Stick = Menu · Left [X] = Spawn · Secret behind spawn!
+                  Right [A] = Flashlight · Left [Y]/Stick = Menu · Left [X] = Spawn
                 </p>
               </div>
             )}

@@ -57,6 +57,7 @@ export interface MultiplayerCallbacks {
     roundTimeLeft: number;
   }) => void;
   onAdminVerified: (isAdmin: boolean) => void;
+  onBetaVerified: (isBetaUnlocked: boolean) => void;
   onVoiceSignal: (fromId: string, signal: VoiceSignalPayload) => void;
   onError: (message: string) => void;
 }
@@ -73,8 +74,10 @@ export class MultiplayerClient {
   public playerName: string;
   public colorHex: number;
   public adminToken: string | null = null;
+  public betaToken: string | null = null;
   public shirt: StarShirt = null;
   public badge: StarBadge = null;
+  public betaBadge = false;
 
   constructor(
     initialRoomId: string,
@@ -120,8 +123,10 @@ export class MultiplayerClient {
           name: this.playerName,
           colorHex: this.colorHex,
           adminToken: this.adminToken,
+          betaToken: this.betaToken,
           shirt: this.shirt,
           badge: this.badge,
+          betaBadge: this.betaBadge,
         });
       });
 
@@ -226,6 +231,10 @@ export class MultiplayerClient {
             this.callbacks.onAdminVerified(Boolean(msg.isAdmin));
             break;
           }
+          case 'beta:verified': {
+            this.callbacks.onBetaVerified(Boolean(msg.isBetaUnlocked));
+            break;
+          }
           case 'voice:signal': {
             if (typeof msg.fromId === 'string' && msg.signal && typeof msg.signal === 'object') {
               this.callbacks.onVoiceSignal(msg.fromId, msg.signal as VoiceSignalPayload);
@@ -284,8 +293,10 @@ export class MultiplayerClient {
       name: this.playerName,
       colorHex: this.colorHex,
       adminToken: this.adminToken,
+      betaToken: this.betaToken,
       shirt: this.shirt,
       badge: this.badge,
+      betaBadge: this.betaBadge,
     });
   }
 
@@ -305,10 +316,16 @@ export class MultiplayerClient {
     this.send({ type: 'admin:auth', token });
   }
 
-  public sendCosmetics(shirt: StarShirt, badge: StarBadge) {
+  public sendBetaAuth(token: string) {
+    this.betaToken = token;
+    this.send({ type: 'beta:auth', token });
+  }
+
+  public sendCosmetics(shirt: StarShirt, badge: StarBadge, betaBadge: boolean) {
     this.shirt = shirt;
     this.badge = badge;
-    this.send({ type: 'player:cosmetics', shirt, badge });
+    this.betaBadge = betaBadge;
+    this.send({ type: 'player:cosmetics', shirt, badge, betaBadge });
   }
 
   public setRoomMode(mode: GameMode) {

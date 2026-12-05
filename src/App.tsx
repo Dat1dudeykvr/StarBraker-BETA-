@@ -42,8 +42,11 @@ const INITIAL_HUD: HudSnapshot = {
   horrorMonsterAlert: false,
   shirt: null,
   badge: null,
+  betaBadge: false,
   isAdmin: false,
   adminClaimed: false,
+  isBetaUnlocked: false,
+  betaClaimed: false,
 };
 
 export default function App() {
@@ -125,6 +128,14 @@ export default function App() {
     [],
   );
 
+  const handleSubmitBetaCode = useCallback(
+    async (code: string, isClaim: boolean) => {
+      if (!engineRef.current) return { ok: false, error: 'Engine initializing' };
+      return engineRef.current.submitBetaCode(code, isClaim);
+    },
+    [],
+  );
+
   return (
     <main className="relative h-full w-full overflow-hidden bg-[#0e1511]">
       <div ref={mountRef} className="h-full w-full" />
@@ -142,6 +153,7 @@ export default function App() {
         onJoinRoom={handleJoinRoom}
         onChangeVrUsername={handleChangeVrUsername}
         onSubmitAdminPasscode={handleSubmitAdminPasscode}
+        onSubmitBetaCode={handleSubmitBetaCode}
       />
     </main>
   );

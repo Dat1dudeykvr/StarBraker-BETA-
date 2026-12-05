@@ -30,6 +30,7 @@ export interface VrMenuState {
   flashlightOn: boolean;
   shirt: StarShirt;
   badge: StarBadge;
+  betaBadge?: boolean;
 }
 
 const ROOM_PRESETS = ['SAKURA', 'STAR1', 'QUEST', 'HORROR'];
@@ -248,7 +249,7 @@ export class VrMenu3D {
     ctx.fillStyle = '#a7f3d0';
     ctx.font = 'bold 21px monospace';
     ctx.textAlign = 'right';
-    const badgeTag = state.badge === 'admin' ? '[AdMiN] ' : '';
+    const badgeTag = `${state.badge === 'admin' ? '[AdMiN] ' : ''}${state.betaBadge ? '[BETA] ' : ''}`;
     ctx.fillText(`${badgeTag}${state.vrUsername}`, 724, 56);
 
     // Match Status Row

@@ -77,6 +77,7 @@ export interface RemotePlayerSnapshot {
   loudness?: number;
   shirt?: StarShirt;
   badge?: StarBadge;
+  betaBadge?: boolean;
   isAdmin?: boolean;
 }
 
@@ -129,6 +130,7 @@ export interface HudSnapshot {
     speaking: boolean;
     shirt: StarShirt;
     badge: StarBadge;
+    betaBadge: boolean;
   }[];
   voiceMicState: VoiceMicState;
   voicePeerCount: number;
@@ -139,6 +141,9 @@ export interface HudSnapshot {
   horrorMonsterAlert: boolean;
   shirt: StarShirt;
   badge: StarBadge;
+  betaBadge: boolean;
   isAdmin: boolean;
   adminClaimed: boolean;
+  isBetaUnlocked: boolean;
+  betaClaimed: boolean;
 }

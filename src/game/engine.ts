@@ -113,12 +113,16 @@ export class CanopyGameEngine {
   private playerColorHex = GORILLA_COLORS[0].hex;
   private readonly armPower = 1.0;
 
-  // Player-only rare cosmetics & Admin session (in memory only!)
+  // Player-only rare cosmetics, Admin & Beta session (tokens kept in memory only!)
   private playerShirt: StarShirt = null;
   private playerBadge: StarBadge = null;
+  private playerBetaBadge = false;
   private isAdmin = false;
   private adminClaimed = false;
   private adminToken: string | null = null;
+  private isBetaUnlocked = false;
+  private betaClaimed = false;
+  private betaToken: string | null = null;
 
   // Multiplayer & VR Username state
   private roomId = 'SAKURA';
@@ -161,6 +165,12 @@ export class CanopyGameEngine {
   private sunLight!: THREE.DirectionalLight;
   private rimLight!: THREE.DirectionalLight;
   private horrorFlashlight!: THREE.PointLight;
+
+  // Live Start Hub Mirror render target
+  private mirrorRt!: THREE.WebGLRenderTarget;
+  private mirrorCam!: THREE.PerspectiveCamera;
+  private mirrorEyePos = new THREE.Vector3();
+  private mirrorPassAccum = 0;
 
   // Impact visual rings
   private pulsePool: SurfacePulse[] = [];
@@ -224,6 +234,7 @@ export class CanopyGameEngine {
     this.bindEvents();
     void this.checkVrSupport();
     void this.refreshAdminStatus();
+    void this.refreshBetaStatus();
     this.startRound(this.mode);
     this.startLoop();
   }
@@ -271,6 +282,52 @@ export class CanopyGameEngine {
     }
   }
 
+  private async refreshBetaStatus() {
+    try {
+      const headers: Record<string, string> = {};
+      if (this.betaToken) {
+        headers.Authorization = `Bearer ${this.betaToken}`;
+      }
+      const res = await fetch('/api/beta/status', { headers });
+      if (!res.ok) return;
+      const data = (await res.json()) as { configured?: boolean; authenticated?: boolean };
+      this.betaClaimed = Boolean(data.configured);
+      if (data.authenticated) {
+        this.isBetaUnlocked = true;
+      }
+      this.emitHud();
+    } catch {
+      // Ignore transient fetch issues
+    }
+  }
+
+  public async submitBetaCode(code: string, isClaim: boolean): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const endpoint = isClaim ? '/api/beta/claim' : '/api/beta/login';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: code }),
+      });
+      const data = (await res.json()) as { ok?: boolean; token?: string; error?: string };
+      if (!res.ok || !data.token) {
+        return { ok: false, error: data.error || 'Beta code check failed' };
+      }
+      this.betaToken = data.token;
+      this.isBetaUnlocked = true;
+      this.betaClaimed = true;
+      this.playerBetaBadge = true;
+      setGorillaCosmetics(this.playerGorilla, this.playerShirt, this.playerBadge, this.playerBetaBadge);
+      this.multiplayer?.sendBetaAuth(data.token);
+      this.multiplayer?.sendCosmetics(this.playerShirt, this.playerBadge, this.playerBetaBadge);
+      this.setBanner('BETA TESTER Badge Unlocked & Equipped!');
+      this.emitHud();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error reaching server' };
+    }
+  }
+
   private initScene() {
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
@@ -294,9 +351,9 @@ export class CanopyGameEngine {
     this.container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    const skyColor = new THREE.Color(0xebb0b8);
+    const skyColor = new THREE.Color(0xe68867);
     this.scene.background = skyColor;
-    this.scene.fog = new THREE.FogExp2(0xebb0b8, 0.0042);
+    this.scene.fog = new THREE.FogExp2(0xe68867, 0.0044);
 
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -307,11 +364,11 @@ export class CanopyGameEngine {
     skyCanvas.height = 256;
     const sCtx = skyCanvas.getContext('2d')!;
     const grad = sCtx.createLinearGradient(0, 0, 0, 256);
-    grad.addColorStop(0.0, '#785a94');
-    grad.addColorStop(0.32, '#e79ab0');
-    grad.addColorStop(0.62, '#f7ba9c');
-    grad.addColorStop(0.84, '#ffe3a8');
-    grad.addColorStop(1.0, '#ffd49b');
+    grad.addColorStop(0.0, '#281f47');
+    grad.addColorStop(0.26, '#7a3b69');
+    grad.addColorStop(0.52, '#d85f4b');
+    grad.addColorStop(0.74, '#ff9d47');
+    grad.addColorStop(1.0, '#ffd478');
     sCtx.fillStyle = grad;
     sCtx.fillRect(0, 0, 4, 256);
     const skyTex = new THREE.CanvasTexture(skyCanvas);
@@ -322,11 +379,11 @@ export class CanopyGameEngine {
     );
     this.scene.add(this.skyDome);
 
-    this.hemiLight = new THREE.HemisphereLight(0xf3bfd4, 0x3b4d31, 0.92);
+    this.hemiLight = new THREE.HemisphereLight(0xf48fb1, 0x2e2336, 0.82);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xffd8a8, 1.98);
-    this.sunLight.position.set(48, 36, -44);
+    this.sunLight = new THREE.DirectionalLight(0xff9a3c, 2.25);
+    this.sunLight.position.set(68, 17, -75);
     this.sunLight.castShadow = !this.isSoftwareGl;
     this.sunLight.shadow.mapSize.width = 2048;
     this.sunLight.shadow.mapSize.height = 2048;
@@ -340,7 +397,7 @@ export class CanopyGameEngine {
     this.sunLight.shadow.normalBias = 0.02;
     this.scene.add(this.sunLight);
 
-    this.rimLight = new THREE.DirectionalLight(0xd4a4e8, 0.55);
+    this.rimLight = new THREE.DirectionalLight(0xb565a7, 0.65);
     this.rimLight.position.set(-44, 28, 40);
     this.scene.add(this.rimLight);
 
@@ -407,6 +464,18 @@ export class CanopyGameEngine {
     this.scene.add(this.playerGorilla.root);
     this.syncPlayerVisibility();
 
+    const mirrorRes = this.isSoftwareGl ? 256 : 512;
+    this.mirrorRt = new THREE.WebGLRenderTarget(mirrorRes, mirrorRes, {
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+    this.mirrorRt.texture.wrapS = THREE.RepeatWrapping;
+    this.mirrorRt.texture.repeat.set(-1, 1);
+    this.mirrorRt.texture.offset.set(1, 0);
+    this.mirrorRt.texture.colorSpace = THREE.SRGBColorSpace;
+    this.world.setMirrorTexture(this.mirrorRt.texture);
+    this.mirrorCam = new THREE.PerspectiveCamera(42, 3.35 / 2.75, 0.1, 120);
+
     this.bots = new BotManager(this.scene, textures.fur);
     this.remotePlayers = new RemotePlayerManager(this.scene, textures.fur);
     this.vrMenu = new VrMenu3D(this.scene);
@@ -453,6 +522,7 @@ export class CanopyGameEngine {
         speaking: Boolean(p.speaking),
         shirt: p.shirt ?? null,
         badge: p.badge ?? null,
+        betaBadge: Boolean(p.betaBadge),
       }));
     };
 
@@ -620,6 +690,10 @@ export class CanopyGameEngine {
           this.isAdmin = ok;
           this.emitHud();
         },
+        onBetaVerified: (ok) => {
+          this.isBetaUnlocked = ok;
+          this.emitHud();
+        },
         onVoiceSignal: (fromId, signal) => {
           void this.voiceChat.handleSignal(fromId, signal);
         },
@@ -699,6 +773,9 @@ export class CanopyGameEngine {
     const modeChanged = this.mode !== mode;
     this.mode = mode;
     this.world.setModeTheme(mode);
+    if (mode !== 'tag') {
+      this.world.setMirrorActive(false);
+    }
     this.horrorFlashlight.intensity = !this.isVrActive && mode === 'shadow_hunt' ? 0.65 : 0;
     if (modeChanged) {
       if (mode === 'shadow_hunt') {
@@ -850,6 +927,7 @@ export class CanopyGameEngine {
         if (this.disposed) return;
         const dt = Math.min(this.clock.getDelta(), 0.05);
         this.updateFrame(dt);
+        this.renderStartMirror(dt);
         this.renderer.render(this.scene, this.camera);
         afterDraw(tick);
       };
@@ -859,9 +937,68 @@ export class CanopyGameEngine {
         if (this.disposed) return;
         const dt = Math.min(this.clock.getDelta(), 0.05);
         this.updateFrame(dt);
+        this.renderStartMirror(dt);
         this.renderer.render(this.scene, this.camera);
       });
     }
+  }
+
+  private renderStartMirror(dt: number) {
+    if (this.mode !== 'tag') {
+      this.world.setMirrorActive(false);
+      return;
+    }
+
+    if (this.isVrActive) {
+      this.mirrorEyePos.copy(_vrHeadWorldPos);
+    } else {
+      this.mirrorEyePos.copy(this.camera.position);
+    }
+
+    const mPos = this.world.mirrorPlanePos;
+    // Only render mirror when player is in front of it and within 10 meters (100 m^2)
+    const inFrontWithin10m =
+      this.mirrorEyePos.x < mPos.x - 0.1 && this.mirrorEyePos.distanceToSquared(mPos) <= 100.0;
+    this.world.setMirrorActive(inFrontWithin10m);
+    if (!inFrontWithin10m) {
+      return;
+    }
+
+    this.mirrorPassAccum += dt;
+    const interval = this.isSoftwareGl ? 0.14 : 0.04;
+    if (this.mirrorPassAccum < interval) return;
+    this.mirrorPassAccum = 0;
+
+    const mirrorX = mPos.x;
+    const distToMirror = Math.max(0.8, mirrorX - this.mirrorEyePos.x);
+    this.mirrorCam.position.set(
+      2 * mirrorX - this.mirrorEyePos.x,
+      this.mirrorEyePos.y,
+      this.mirrorEyePos.z,
+    );
+    this.mirrorCam.lookAt(mirrorX, mPos.y, mPos.z);
+    this.mirrorCam.fov = THREE.MathUtils.clamp(
+      (2 * Math.atan(1.375 / distToMirror) * 180) / Math.PI,
+      26,
+      82,
+    );
+    this.mirrorCam.updateProjectionMatrix();
+
+    const prevXrEnabled = this.renderer.xr.enabled;
+    const prevTarget = this.renderer.getRenderTarget();
+    const prevHeadVisible = this.playerGorilla.headGroup.visible;
+
+    this.renderer.xr.enabled = false;
+    this.playerGorilla.headGroup.visible = true;
+    this.world.setMirrorVisibleForPass(false);
+    this.renderer.setRenderTarget(this.mirrorRt);
+    this.renderer.clear();
+    this.renderer.render(this.scene, this.mirrorCam);
+
+    this.renderer.setRenderTarget(prevTarget);
+    this.world.setMirrorVisibleForPass(true);
+    this.playerGorilla.headGroup.visible = prevHeadVisible;
+    this.renderer.xr.enabled = prevXrEnabled;
   }
 
   private sampleTrackedVrHand(
@@ -933,8 +1070,17 @@ export class CanopyGameEngine {
 
       if (btn.id === 'beta_shirt') {
         this.playerShirt = this.playerShirt === 'beta_tester' ? null : 'beta_tester';
-        setGorillaCosmetics(this.playerGorilla, this.playerShirt, this.playerBadge);
-        this.multiplayer?.sendCosmetics(this.playerShirt, this.playerBadge);
+        setGorillaCosmetics(
+          this.playerGorilla,
+          this.playerShirt,
+          this.playerBadge,
+          this.playerBetaBadge,
+        );
+        this.multiplayer?.sendCosmetics(
+          this.playerShirt,
+          this.playerBadge,
+          this.playerBetaBadge,
+        );
         soundEngine.playButtonClick(true);
         this.spawnImpactPulse(btn.worldPos, _up, 0xef4444, 1.3);
         this.setBanner(
@@ -955,14 +1101,54 @@ export class CanopyGameEngine {
           continue;
         }
         this.playerBadge = this.playerBadge === 'admin' ? null : 'admin';
-        setGorillaCosmetics(this.playerGorilla, this.playerShirt, this.playerBadge);
-        this.multiplayer?.sendCosmetics(this.playerShirt, this.playerBadge);
+        setGorillaCosmetics(
+          this.playerGorilla,
+          this.playerShirt,
+          this.playerBadge,
+          this.playerBetaBadge,
+        );
+        this.multiplayer?.sendCosmetics(
+          this.playerShirt,
+          this.playerBadge,
+          this.playerBetaBadge,
+        );
         soundEngine.playButtonClick(true);
         this.spawnImpactPulse(btn.worldPos, _up, 0xffffff, 1.4);
         this.setBanner(
           this.playerBadge === 'admin'
             ? 'Equipped AdMiN Black-and-White Badge!'
             : 'Removed AdMiN Badge',
+        );
+        const h = hitLeft ? leftHaptic : rightHaptic;
+        void h?.pulse(0.85, 70);
+        this.emitHud();
+      } else if (btn.id === 'beta_badge') {
+        if (!this.isBetaUnlocked) {
+          soundEngine.playButtonClick(false);
+          this.setBanner('BETA TESTER Badge locked — Enter Beta Code in browser menu first!');
+          const h = hitLeft ? leftHaptic : rightHaptic;
+          void h?.pulse(0.35, 35);
+          this.emitHud();
+          continue;
+        }
+        this.playerBetaBadge = !this.playerBetaBadge;
+        setGorillaCosmetics(
+          this.playerGorilla,
+          this.playerShirt,
+          this.playerBadge,
+          this.playerBetaBadge,
+        );
+        this.multiplayer?.sendCosmetics(
+          this.playerShirt,
+          this.playerBadge,
+          this.playerBetaBadge,
+        );
+        soundEngine.playButtonClick(true);
+        this.spawnImpactPulse(btn.worldPos, _up, 0xdc2626, 1.4);
+        this.setBanner(
+          this.playerBetaBadge
+            ? 'Equipped BETA TESTER Badge!'
+            : 'Removed BETA TESTER Badge',
         );
         const h = hitLeft ? leftHaptic : rightHaptic;
         void h?.pulse(0.85, 70);
@@ -1085,6 +1271,7 @@ export class CanopyGameEngine {
             flashlightOn: this.flashlightOn,
             shirt: this.playerShirt,
             badge: this.playerBadge,
+            betaBadge: this.playerBetaBadge,
           },
           {
             onSelectColor: (hex) => this.setPlayerColor(hex),
@@ -1136,8 +1323,9 @@ export class CanopyGameEngine {
     }
 
     for (const ev of this.locomotion.impactEvents) {
-      if (ev.intensity > 0.72) {
-        this.impactNoiseLevel = Math.min(1, Math.max(this.impactNoiseLevel, ev.intensity * 0.42));
+      // Keep running arm-swings strictly in the GREEN noise zone (1–3 bars, <= 0.24)
+      if (ev.intensity > 0.45) {
+        this.impactNoiseLevel = Math.min(0.24, Math.max(this.impactNoiseLevel, ev.intensity * 0.14));
       }
       const col = this.playerIsLava
         ? 0xff7b29
@@ -1178,10 +1366,10 @@ export class CanopyGameEngine {
 
     // Compute live loudness for wrist watch meter & Shadow Stalker sound detection
     this.effectiveLoudness = Math.min(1, Math.max(this.voiceChat.localLoudness, this.impactNoiseLevel));
-    this.tooLoud = this.effectiveLoudness >= 0.45;
+    this.tooLoud = this.effectiveLoudness >= 0.46;
 
     this.noiseEmitAccum += dt;
-    if (this.noiseEmitAccum >= 0.1 && this.mpConnected && (this.voiceChat.micState === 'active' || this.impactNoiseLevel > 0.1)) {
+    if (this.noiseEmitAccum >= 0.1 && this.mpConnected && (this.voiceChat.micState === 'active' || this.effectiveLoudness > 0.14)) {
       this.noiseEmitAccum = 0;
       this.multiplayer.sendVoiceState(
         this.voiceChat.micState === 'active',
@@ -1322,13 +1510,15 @@ export class CanopyGameEngine {
             isLava: p.isLava,
             isSelf: p.isSelf,
             isAdmin: p.badge === 'admin',
+            isBeta: p.betaBadge,
           }))
         : [
             {
               name: this.vrUsername,
               isLava: this.playerIsLava,
               isSelf: true,
-              isAdmin: this.isAdmin,
+              isAdmin: this.isAdmin && this.playerBadge === 'admin',
+              isBeta: this.playerBetaBadge,
             },
           ];
 
@@ -1342,7 +1532,7 @@ export class CanopyGameEngine {
             ? this.tooLoud
               ? 'WARNING: TOO LOUD! THE STALKER HEARS YOU!'
               : `SURVIVORS ${survivors}/${total} · Hide In Rooms & Turn Light OFF [A]`
-            : `${survivors}/${total} LEFT · AI Max 10 (1.25x AI Speed)`,
+            : `${survivors}/${total} LEFT · AI Max 10`,
         hintLine: 'Left Menu (Y) = Menu · Right A = Flashlight · Left X = Spawn',
         playersList,
       });
@@ -1508,8 +1698,11 @@ export class CanopyGameEngine {
       horrorMonsterAlert: monsterAlert,
       shirt: this.playerShirt,
       badge: this.playerBadge,
+      betaBadge: this.playerBetaBadge,
       isAdmin: this.isAdmin,
       adminClaimed: this.adminClaimed,
+      isBetaUnlocked: this.isBetaUnlocked,
+      betaClaimed: this.betaClaimed,
     });
   }
 
@@ -1530,6 +1723,7 @@ export class CanopyGameEngine {
     dom.removeEventListener('webglcontextlost', this.handleWebglLostBound);
     dom.removeEventListener('webglcontextrestored', this.handleWebglRestoredBound);
 
+    this.mirrorRt?.dispose();
     this.world.dispose();
     this.renderer.dispose();
     if (dom.parentElement === this.container) {

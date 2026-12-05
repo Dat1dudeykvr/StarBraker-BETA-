@@ -68,8 +68,8 @@ const MAX_ALTITUDE = 50.0;
 const MAX_ARM_TETHER = 1.28;
 const VR_JUMP_MULTIPLIER = 1.28;
 const VR_MAX_LAUNCH_SPEED = 14.8;
-const TORSO_BELOW_EYE = 0.46;
-const TORSO_BEHIND_EYE = 0.12;
+const TORSO_BELOW_EYE = 0.58;
+const TORSO_BEHIND_EYE = 0.14;
 
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();
@@ -432,7 +432,7 @@ export class GorillaLocomotion {
     _vrHeadOffset.copy(vrInput.headLocalPos).applyQuaternion(_rigQuat);
     const torsoBackX = Math.sin(this.headYaw) * TORSO_BEHIND_EYE;
     const torsoBackZ = Math.cos(this.headYaw) * TORSO_BEHIND_EYE;
-    const torsoDropY = Math.max(0.42, vrInput.headLocalPos.y - TORSO_BELOW_EYE);
+    const torsoDropY = Math.max(0.14, vrInput.headLocalPos.y - TORSO_BELOW_EYE);
 
     this.bodyPos.set(
       this.rigFloorPos.x + _vrHeadOffset.x + torsoBackX,

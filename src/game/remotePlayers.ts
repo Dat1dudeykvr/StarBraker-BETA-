@@ -19,6 +19,7 @@ interface RemoteStarAvatar {
   localSpeaking: boolean;
   shirt: StarShirt;
   badge: StarBadge;
+  betaBadge: boolean;
   rig: GorillaRig;
   labelSprite: THREE.Sprite;
   labelCanvas: HTMLCanvasElement;
@@ -72,6 +73,7 @@ export class RemotePlayerManager {
   public addOrUpdate(snapshot: RemotePlayerSnapshot) {
     const nextShirt: StarShirt = snapshot.shirt === 'beta_tester' ? 'beta_tester' : null;
     const nextBadge: StarBadge = snapshot.badge === 'admin' ? 'admin' : null;
+    const nextBetaBadge = Boolean(snapshot.betaBadge);
 
     let avatar = this.avatars.get(snapshot.id);
     if (!avatar) {
@@ -109,6 +111,7 @@ export class RemotePlayerManager {
         localSpeaking: false,
         shirt: nextShirt,
         badge: nextBadge,
+        betaBadge: nextBetaBadge,
         rig,
         labelSprite,
         labelCanvas,
@@ -153,14 +156,15 @@ export class RemotePlayerManager {
 
       this.drawLabel(avatar);
       setGorillaAppearance(avatar.rig, avatar.colorHex, avatar.isLava);
-      setGorillaCosmetics(avatar.rig, avatar.shirt, avatar.badge);
+      setGorillaCosmetics(avatar.rig, avatar.shirt, avatar.badge, avatar.betaBadge);
       this.avatars.set(snapshot.id, avatar);
       return;
     }
 
     const appearanceChanged =
       avatar.colorHex !== snapshot.colorHex || avatar.isLava !== snapshot.isLava;
-    const cosmeticsChanged = avatar.shirt !== nextShirt || avatar.badge !== nextBadge;
+    const cosmeticsChanged =
+      avatar.shirt !== nextShirt || avatar.badge !== nextBadge || avatar.betaBadge !== nextBetaBadge;
     const nextMic = Boolean(snapshot.micEnabled);
     const nextSpeaking = Boolean(snapshot.speaking);
     const labelChanged =
@@ -168,7 +172,8 @@ export class RemotePlayerManager {
       avatar.isLava !== snapshot.isLava ||
       avatar.micEnabled !== nextMic ||
       avatar.speaking !== nextSpeaking ||
-      avatar.badge !== nextBadge;
+      avatar.badge !== nextBadge ||
+      avatar.betaBadge !== nextBetaBadge;
 
     avatar.name = snapshot.name;
     avatar.colorHex = snapshot.colorHex;
@@ -177,6 +182,7 @@ export class RemotePlayerManager {
     avatar.speaking = nextSpeaking;
     avatar.shirt = nextShirt;
     avatar.badge = nextBadge;
+    avatar.betaBadge = nextBetaBadge;
     avatar.targetPos.set(snapshot.pos.x, snapshot.pos.y, snapshot.pos.z);
     avatar.targetYaw = snapshot.yaw;
     avatar.targetLeftHand.set(snapshot.leftHand.x, snapshot.leftHand.y, snapshot.leftHand.z);
@@ -197,7 +203,7 @@ export class RemotePlayerManager {
       setGorillaAppearance(avatar.rig, avatar.colorHex, avatar.isLava);
     }
     if (cosmeticsChanged) {
-      setGorillaCosmetics(avatar.rig, avatar.shirt, avatar.badge);
+      setGorillaCosmetics(avatar.rig, avatar.shirt, avatar.badge, avatar.betaBadge);
     }
     if (labelChanged) {
       this.drawLabel(avatar);
@@ -214,12 +220,14 @@ export class RemotePlayerManager {
     ctx.strokeStyle =
       avatar.badge === 'admin'
         ? '#ffffff'
-        : isTalking
-          ? '#34d399'
-          : avatar.isLava
-            ? '#fb923c'
-            : 'rgba(255,255,255,0.28)';
-    ctx.lineWidth = isTalking || avatar.badge === 'admin' ? 3 : 2;
+        : avatar.betaBadge
+          ? '#ef4444'
+          : isTalking
+            ? '#34d399'
+            : avatar.isLava
+              ? '#fb923c'
+              : 'rgba(255,255,255,0.28)';
+    ctx.lineWidth = isTalking || avatar.badge === 'admin' || avatar.betaBadge ? 3 : 2;
     ctx.strokeRect(10, 12, 236, 40);
 
     ctx.fillStyle = isTalking ? '#a7f3d0' : avatar.isLava ? '#ffedd5' : '#f8fafc';
@@ -227,9 +235,10 @@ export class RemotePlayerManager {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const adminTag = avatar.badge === 'admin' ? '[AdMiN] ' : '';
+    const betaTag = avatar.betaBadge ? '[BETA] ' : '';
     const prefix = isTalking ? '((o)) ' : avatar.micEnabled ? 'MIC · ' : '';
     const suffix = avatar.isLava ? ' · LAVA' : '';
-    ctx.fillText(`${adminTag}${prefix}${avatar.name}${suffix}`, 128, 33);
+    ctx.fillText(`${adminTag}${betaTag}${prefix}${avatar.name}${suffix}`, 128, 33);
     avatar.labelTex.needsUpdate = true;
   }
 
