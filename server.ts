@@ -96,8 +96,8 @@ interface StoredAdminHash {
 }
 
 const PORT = Number(process.env.PORT || 3000);
-const ROUND_DURATION_MS = 120_000; // 2 minutes for Tag
-const SHADOW_HUNT_ROUND_DURATION_MS = 180_000; // 3 minutes for Shadow Hunt
+const ROUND_DURATION_MS = 150_000; // 2:30 for Tag
+const SHADOW_HUNT_ROUND_DURATION_MS = 150_000; // 2:30 for Shadow Hunt
 const ROUND_RESET_DELAY_MS = 5_000;
 const TICK_MS = 50; // 20 Hz server tick
 const MAX_TAG_PLAYERS = 10;

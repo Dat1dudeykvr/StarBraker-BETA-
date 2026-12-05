@@ -453,6 +453,8 @@ export class BotManager {
   private monsterRoarCooldown = 0;
   private monsterWisps: THREE.Mesh[] = [];
   private monsterTwitchTime = 0;
+  private monsterStuckCheckTimer = 0;
+  private monsterLastPos = new THREE.Vector3();
 
   // Persistent Adaptive AI Learning across rounds (learns player perches, rooms & juke side!)
   private trackedPlayerVel = new THREE.Vector3();
@@ -796,6 +798,19 @@ export class BotManager {
     this.monsterAttackCooldown = Math.max(0, this.monsterAttackCooldown - clampedDt);
     this.monsterRoarCooldown = Math.max(0, this.monsterRoarCooldown - clampedDt);
     this.monsterHopTimer -= clampedDt;
+
+    // Un-stucking force if monster gets stuck against walls or corners
+    this.monsterStuckCheckTimer += clampedDt;
+    if (this.monsterStuckCheckTimer >= 0.6) {
+      this.monsterStuckCheckTimer = 0;
+      if (this.monsterPos.distanceToSquared(this.monsterLastPos) < 0.2) {
+        this.monsterPatrolIndex = (this.monsterPatrolIndex + 1) % HALLWAY_NODES.length;
+        this.monsterPos.x += (Math.random() - 0.5) * 4.0;
+        this.monsterPos.z += (Math.random() - 0.5) * 4.0;
+        this.monsterVel.set(0, 4.0, 0);
+      }
+      this.monsterLastPos.copy(this.monsterPos);
+    }
 
     // Safe Airlock at Z > 76 in the 176m Shadow Hunt facility
     const inSafeHub = Math.abs(playerPos.x) < 7.0 && playerPos.z > 76.0;

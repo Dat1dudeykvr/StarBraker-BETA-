@@ -204,6 +204,83 @@ function buildBetaBadgePedestalPreviewTexture() {
   return tex;
 }
 
+function createListBoardGroup(
+  title: string,
+  names: string[],
+  bg: string,
+  border: string,
+  trimMat: THREE.Material,
+  woodMat: THREE.Material,
+  roofSlateMat: THREE.Material,
+  track: <T extends { dispose: () => void }>(item: T) => T,
+) {
+  const group = new THREE.Group();
+
+  // Wall-mounting back plate
+  const backPlate = new THREE.Mesh(track(new THREE.BoxGeometry(2.44, 1.56, 0.08)), trimMat);
+  backPlate.position.set(0, 0, -0.04);
+  group.add(backPlate);
+
+  // Wooden frame
+  const frameBox = new THREE.Mesh(track(new THREE.BoxGeometry(2.36, 1.48, 0.06)), woodMat);
+  frameBox.position.set(0, 0, 0);
+  group.add(frameBox);
+
+  // Decorative top cap
+  const roofCap = new THREE.Mesh(track(new THREE.BoxGeometry(2.52, 0.12, 0.18)), roofSlateMat);
+  roofCap.position.set(0, 0.78, 0.04);
+  group.add(roofCap);
+
+  // Decorative bottom ledge
+  const baseLedge = new THREE.Mesh(track(new THREE.BoxGeometry(2.46, 0.08, 0.14)), trimMat);
+  baseLedge.position.set(0, -0.76, 0.03);
+  group.add(baseLedge);
+
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 320;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, 512, 320);
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 8;
+  ctx.strokeRect(8, 8, 496, 304);
+
+  // Header Title
+  ctx.fillStyle = border;
+  ctx.font = 'bold 36px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, 256, 52);
+
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(36, 86);
+  ctx.lineTo(476, 86);
+  ctx.stroke();
+
+  // Names list
+  ctx.font = 'bold 28px monospace';
+  ctx.fillStyle = '#ffffff';
+  names.forEach((name, idx) => {
+    ctx.fillText(`${idx + 1}. ${name}`, 256, 136 + idx * 58);
+  });
+
+  const tex = track(new THREE.CanvasTexture(c));
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+
+  const screen = new THREE.Mesh(
+    track(new THREE.PlaneGeometry(2.22, 1.32)),
+    track(new THREE.MeshBasicMaterial({ map: tex })),
+  );
+  screen.position.set(0, 0, 0.035);
+  group.add(screen);
+
+  return group;
+}
+
 export function buildCanopyWorld(
   scene: THREE.Scene,
   textures: TextureBundle,
@@ -1363,11 +1440,22 @@ export function buildCanopyWorld(
   }
   const aiPerches: THREE.Vector3[] = [...sakuraPerches];
 
-  // 13. In-World Wooden Welcome & Player Roster Stand right inside the Start Hub!
-  const boardPos = new THREE.Vector3(-3.3, hubDeckY + 0.25, hubZ - 2.6);
+  // 13. Devs & Beta Testers Boards mounted next to each other on the LEFT wall of Start Hub!
+  const devsBoardSakura = createListBoardGroup('DEVELOPERS', ['dat1dudeykvr', 'lake'], '#181116', '#f59e0b', crimsonWoodMat, woodMat, roofSlateMat, track);
+  devsBoardSakura.position.set(hubX - 5.33, hubDeckY + 2.05, hubZ - 1.5);
+  devsBoardSakura.rotation.y = Math.PI / 2;
+  sakuraGroup.add(devsBoardSakura);
+
+  const betaBoardSakura = createListBoardGroup('BETA TESTERS', ['indigo', 'collin', 'xander'], '#12060a', '#ef4444', crimsonWoodMat, woodMat, roofSlateMat, track);
+  betaBoardSakura.position.set(hubX - 5.33, hubDeckY + 2.05, hubZ + 1.5);
+  betaBoardSakura.rotation.y = Math.PI / 2;
+  sakuraGroup.add(betaBoardSakura);
+
+  // Scoreboard stand
+  const boardPos = new THREE.Vector3(0, hubDeckY + 0.25, hubZ - 4.6);
   const boardGroup = new THREE.Group();
   boardGroup.position.copy(boardPos);
-  boardGroup.rotation.y = 0.55;
+  boardGroup.rotation.y = 0;
   sakuraGroup.add(boardGroup);
 
   const postGeo = track(new THREE.CylinderGeometry(0.09, 0.11, 2.2, 6));
@@ -1668,6 +1756,17 @@ export function buildCanopyWorld(
   );
   hallMonitorScreen.position.set(-4.7, 2.05, 76.12);
   hallwayGroup.add(hallMonitorScreen);
+
+  // Devs & Beta Testers Boards mounted next to each other on the LEFT wall of Shadow Hunt Airlock!
+  const devsBoardHall = createListBoardGroup('DEVELOPERS', ['dat1dudeykvr', 'lake'], '#181116', '#f59e0b', hallTrimMat, woodMat, roofSlateMat, track);
+  devsBoardHall.position.set(-6.93, 2.05, 81.5);
+  devsBoardHall.rotation.y = Math.PI / 2;
+  hallwayGroup.add(devsBoardHall);
+
+  const betaBoardHall = createListBoardGroup('BETA TESTERS', ['indigo', 'collin', 'xander'], '#12060a', '#ef4444', hallTrimMat, woodMat, roofSlateMat, track);
+  betaBoardHall.position.set(-6.93, 2.05, 84.5);
+  betaBoardHall.rotation.y = Math.PI / 2;
+  hallwayGroup.add(betaBoardHall);
 
   // Scary Warning Signs at Key Corridor Junctions
   const warnTex = track(

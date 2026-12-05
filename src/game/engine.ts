@@ -581,7 +581,7 @@ export class CanopyGameEngine {
 
       const prevStatus = this.roundStatus;
       this.roundStatus = data.roundStatus;
-      this.roundTimeLeft = this.mode === 'shadow_hunt' ? 0 : data.roundTimeLeft;
+      this.roundTimeLeft = data.roundTimeLeft;
       this.roundWinners = data.roundWinners ?? [];
 
       if (prevStatus === 'active' && data.roundStatus !== 'active') {
@@ -683,7 +683,7 @@ export class CanopyGameEngine {
           }
           this.applyModeVisuals(data.mode);
           this.roundStatus = data.roundStatus;
-          this.roundTimeLeft = data.mode === 'shadow_hunt' ? 0 : data.roundTimeLeft;
+          this.roundTimeLeft = data.roundTimeLeft;
           this.roundWinners = [];
           if (data.monster) this.remoteMonster = data.monster;
           this.bots.setVisible(data.mode === 'tag' && this.latestServerBots.length > 0);
@@ -698,7 +698,7 @@ export class CanopyGameEngine {
         onRoundReset: (data) => {
           if (this.mpConnected) {
             this.roundStatus = data.roundStatus;
-            this.roundTimeLeft = this.mode === 'shadow_hunt' ? 0 : data.roundTimeLeft;
+            this.roundTimeLeft = data.roundTimeLeft;
             this.roundWinners = [];
             this.setBanner('New Multiplayer Round!');
           }
@@ -739,6 +739,36 @@ export class CanopyGameEngine {
       this.syncPlayerVisibility();
       this.emitHud();
     });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === 'm' || e.key === 'M' || e.key === 'Tab') {
+        e.preventDefault();
+        this.toggleVrMenu();
+      }
+    });
+  }
+
+  public toggleVrMenu() {
+    if (this.isVrActive) {
+      const xrCam = this.renderer.xr.getCamera();
+      xrCam.updateMatrixWorld(true);
+      xrCam.getWorldPosition(_vrHeadWorldPos);
+      xrCam.getWorldQuaternion(_vrHeadWorldQuat);
+      if (_vrHeadWorldPos.lengthSq() < 0.1 || !Number.isFinite(_vrHeadWorldPos.x)) {
+        _vrHeadWorldPos.set(
+          this.locomotion.bodyPos.x,
+          this.locomotion.bodyPos.y + 0.42,
+          this.locomotion.bodyPos.z,
+        );
+        _vrHeadWorldQuat.setFromAxisAngle(_up, this.locomotion.headYaw);
+      }
+    } else {
+      _vrHeadWorldPos.copy(this.camera.position);
+      _vrHeadWorldQuat.copy(this.camera.quaternion);
+    }
+    this.vrMenu.toggle(_vrHeadWorldPos, _vrHeadWorldQuat);
+    this.emitHud();
   }
 
   private async checkVrSupport() {
@@ -868,7 +898,7 @@ export class CanopyGameEngine {
 
   private startRound(mode: GameMode) {
     this.tagsCount = 0;
-    this.roundTimeLeft = mode === 'shadow_hunt' ? 180 : 120;
+    this.roundTimeLeft = 150;
     this.roundStatus = 'active';
     this.roundWinners = [];
     this.roundResetDelay = 0;
@@ -1221,14 +1251,19 @@ export class CanopyGameEngine {
       );
 
       const xrCam = this.renderer.xr.getCamera();
-      _vrHeadPos.copy(xrCam.position);
-      _vrHeadEuler.setFromQuaternion(xrCam.quaternion, 'YXZ');
+      xrCam.updateMatrixWorld(true);
+      xrCam.getWorldPosition(_vrHeadWorldPos);
+      xrCam.getWorldQuaternion(_vrHeadWorldQuat);
+      _vrHeadEuler.setFromQuaternion(_vrHeadWorldQuat, 'YXZ');
       this.headPitch = THREE.MathUtils.clamp(_vrHeadEuler.x, -1.35, 1.35);
       this.headRoll = THREE.MathUtils.clamp(_vrHeadEuler.z, -0.85, 0.85);
 
+      this.camera.updateMatrixWorld(true);
+      _vrHeadPos.copy(this.camera.position);
+
       const vrFrame: VrInputFrame = {
         headLocalPos: _vrHeadPos,
-        headLocalYaw: _vrHeadEuler.y,
+        headLocalYaw: _vrHeadEuler.y - this.locomotion.rigYaw,
         left: leftData.sample,
         right: rightData.sample,
         turnStickX: rightData.stickX,
@@ -1239,9 +1274,18 @@ export class CanopyGameEngine {
       this.playerRig.rotation.set(0, this.locomotion.rigYaw, 0);
       this.playerRig.updateMatrixWorld(true);
 
-      // Compute true world-space VR head pose relative to the moved playerRig!
-      _vrHeadWorldPos.copy(_vrHeadPos).applyMatrix4(this.playerRig.matrixWorld);
-      _vrHeadWorldQuat.multiplyQuaternions(this.playerRig.quaternion, xrCam.quaternion);
+      // Re-query true world-space VR head pose synced with updated player locomotion
+      xrCam.updateMatrixWorld(true);
+      xrCam.getWorldPosition(_vrHeadWorldPos);
+      xrCam.getWorldQuaternion(_vrHeadWorldQuat);
+      if (_vrHeadWorldPos.lengthSq() < 0.1 || !Number.isFinite(_vrHeadWorldPos.x)) {
+        _vrHeadWorldPos.set(
+          this.locomotion.bodyPos.x,
+          this.locomotion.bodyPos.y + 0.42,
+          this.locomotion.bodyPos.z,
+        );
+        _vrHeadWorldQuat.setFromAxisAngle(_up, this.locomotion.headYaw);
+      }
 
       const menuBtn = leftData.faceSecondaryPressed || leftData.stickPressed;
       if (menuBtn && !this.prevVrMenuBtn) {
@@ -1357,6 +1401,13 @@ export class CanopyGameEngine {
         .set(-Math.sin(this.locomotion.headYaw), -0.08, -Math.cos(this.locomotion.headYaw))
         .normalize();
       this.rightHandDir.copy(_rightAimDir);
+
+      _vrHeadWorldPos.copy(this.camera.position);
+      _vrHeadWorldQuat.copy(this.camera.quaternion);
+
+      if (this.vrMenu.open) {
+        this.vrMenu.updateFollow(_vrHeadWorldPos, _vrHeadWorldQuat, dt);
+      }
     }
 
     for (const ev of this.locomotion.impactEvents) {

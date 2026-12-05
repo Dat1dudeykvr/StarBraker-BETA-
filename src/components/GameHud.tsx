@@ -30,6 +30,7 @@ interface GameHudProps {
   onEnterVr: () => void;
   onJoinRoom: (roomId: string) => void;
   onChangeVrUsername: (name: string) => void;
+  onToggleVrMenu?: () => void;
   onSubmitAdminPasscode: (passcode: string, isClaim: boolean) => Promise<{ ok: boolean; error?: string }>;
   onSubmitBetaCode: (code: string, isClaim: boolean) => Promise<{ ok: boolean; error?: string }>;
 }
@@ -43,6 +44,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSelectColor,
   onToggleMute,
   onToggleMic,
+  onToggleVrMenu,
   onEnterVr,
   onJoinRoom,
   onChangeVrUsername,
@@ -211,6 +213,21 @@ export const GameHud: React.FC<GameHudProps> = ({
                     ? 'Mic Blocked'
                     : 'Mic Off'}
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleVrMenu}
+            title={hud.vrMenuOpen ? 'Close Menu' : 'Open In-Game Menu (Follows you)'}
+            aria-label={hud.vrMenuOpen ? 'Close Menu' : 'Open In-Game Menu'}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium cursor-pointer ${
+              hud.vrMenuOpen
+                ? 'border-amber-400/80 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                : 'border-white/12 bg-[#0e1511]/90 text-stone-200 hover:bg-white/10'
+            }`}
+          >
+            <Sparkles className="h-4 w-4 text-amber-300" />
+            <span className="whitespace-nowrap">{hud.vrMenuOpen ? 'Close Menu' : 'Menu'}</span>
           </button>
 
           <button

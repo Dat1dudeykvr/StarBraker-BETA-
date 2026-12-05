@@ -121,8 +121,8 @@ export class VrMenu3D {
       if (_fwd.lengthSq() < 0.001) _fwd.set(0, 0, -1);
       _fwd.normalize();
       this.followDir.copy(_fwd);
-      this.group.position.copy(headWorldPos).addScaledVector(this.followDir, 1.32);
-      this.group.position.y = headWorldPos.y - 0.08;
+      this.group.position.copy(headWorldPos).addScaledVector(this.followDir, 1.15);
+      this.group.position.y = headWorldPos.y - 0.1;
       this.group.lookAt(headWorldPos.x, this.group.position.y, headWorldPos.z);
     }
   }
@@ -143,19 +143,25 @@ export class VrMenu3D {
 
     _fwd.set(0, 0, -1).applyQuaternion(headWorldQuat);
     _fwd.y = 0;
-    if (_fwd.lengthSq() > 0.001) {
-      _fwd.normalize();
-      // Gently orbit menu back in front only if player turns > ~35 deg away so button aiming stays steady
-      const dot = this.followDir.dot(_fwd);
-      const turnAlpha = dot < 0.82 ? 1 - Math.exp(-5.0 * dt) : 1 - Math.exp(-0.9 * dt);
-      this.followDir.lerp(_fwd, turnAlpha).normalize();
+    if (_fwd.lengthSq() < 0.001) _fwd.set(0, 0, -1);
+    _fwd.normalize();
+
+    // Responsive smooth rotation toward player's gaze
+    const dot = this.followDir.dot(_fwd);
+    const rotSpeed = dot < 0.65 ? 12.0 : dot < 0.9 ? 5.5 : 2.5;
+    const turnAlpha = 1 - Math.exp(-rotSpeed * dt);
+    this.followDir.lerp(_fwd, turnAlpha).normalize();
+
+    _desiredPos.copy(headWorldPos).addScaledVector(this.followDir, 1.15);
+    _desiredPos.y = headWorldPos.y - 0.1;
+
+    // Immediately snap if player teleported/respawned or moved far away (> 2.5m)
+    if (this.group.position.distanceToSquared(_desiredPos) > 6.25) {
+      this.group.position.copy(_desiredPos);
+    } else {
+      const posAlpha = 1 - Math.exp(-24.0 * Math.min(dt, 0.05));
+      this.group.position.lerp(_desiredPos, posAlpha);
     }
-
-    _desiredPos.copy(headWorldPos).addScaledVector(this.followDir, 1.32);
-    _desiredPos.y = headWorldPos.y - 0.08;
-
-    const posAlpha = 1 - Math.exp(-10.0 * Math.min(dt, 0.05));
-    this.group.position.lerp(_desiredPos, posAlpha);
     this.group.lookAt(headWorldPos.x, this.group.position.y, headWorldPos.z);
   }
 

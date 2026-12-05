@@ -136,6 +136,10 @@ export default function App() {
     [],
   );
 
+  const handleToggleVrMenu = useCallback(() => {
+    engineRef.current?.toggleVrMenu();
+  }, []);
+
   return (
     <main className="relative h-full w-full overflow-hidden bg-[#0e1511]">
       <div ref={mountRef} className="h-full w-full" />
@@ -149,6 +153,7 @@ export default function App() {
         onSelectColor={handleSelectColor}
         onToggleMute={handleToggleMute}
         onToggleMic={handleToggleMic}
+        onToggleVrMenu={handleToggleVrMenu}
         onEnterVr={handleEnterVr}
         onJoinRoom={handleJoinRoom}
         onChangeVrUsername={handleChangeVrUsername}
