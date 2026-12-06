@@ -11,13 +11,19 @@ import {
 } from './types';
 
 export interface WorldInteractiveButton {
-  id: 'beta_shirt' | 'admin_badge' | 'beta_badge';
+  id: 'beta_shirt' | 'menu_button';
+  modeFilter?: 'sakura' | 'shadow_hunt';
   worldPos: THREE.Vector3;
   radius: number;
   capMesh: THREE.Mesh;
   baseY: number;
   pressAnim: number;
   cooldown: number;
+}
+
+export interface WorldAnchorPose {
+  pos: THREE.Vector3;
+  rotY: number;
 }
 
 export interface CanopyWorld {
@@ -28,6 +34,8 @@ export interface CanopyWorld {
   getBoundsRadius: () => number;
   isInHidingRoom: (pos: THREE.Vector3) => boolean;
   buttons: WorldInteractiveButton[];
+  menuAnchors: { sakura: WorldAnchorPose; hall: WorldAnchorPose };
+  houseBoardAnchors: { sakura: WorldAnchorPose; hall: WorldAnchorPose };
   mirrorMesh: THREE.Mesh;
   mirrorPlanePos: THREE.Vector3;
   mirrorNormal: THREE.Vector3;
@@ -82,13 +90,13 @@ export function groundHeightAt(x: number, z: number): number {
   const startHill =
     startDist < 14.0 ? 4.4 * Math.pow(Math.cos((startDist / 14.0) * (Math.PI * 0.5)), 1.3) : 0;
 
-  // Secret hidden ground pit tucked right behind the back of the stump (x = 0, z = 66.0)
-  const pitDist = Math.hypot(x / 1.25, z - 66.0);
+  // Secret hidden ground pit tucked right behind the back of the stump (x = 0, z = 63.8)
+  const pitDist = Math.hypot(x / 1.25, z - 63.8);
   const secretPitDip =
-    pitDist < 2.2
-      ? -2.2
-      : pitDist < 5.0
-        ? -2.2 * (0.5 + 0.5 * Math.cos(((pitDist - 2.2) / 2.8) * Math.PI))
+    pitDist < 2.0
+      ? -2.0
+      : pitDist < 4.2
+        ? -2.0 * (0.5 + 0.5 * Math.cos(((pitDist - 2.0) / 2.2) * Math.PI))
         : 0;
 
   // Gentle rolling clearing mounds across the 2x arena
@@ -96,13 +104,14 @@ export function groundHeightAt(x: number, z: number): number {
     Math.sin(x * 0.05) * Math.cos(z * 0.05) * 0.52 +
     Math.sin(x * 0.12 + 1.1) * Math.sin(z * 0.11) * 0.2;
 
-  // Expanded canyon rim starting at r = 60m -> 90m (with alcove carve-out behind the stump for secret pit)
-  const rimEffectiveR = z > 52.0 && Math.abs(x) < 11.0 ? Math.max(0, r - 6.5) : r;
+  // Expanded canyon rim starting at r = 61m -> 90m, sealed tightly behind the rear pit past z = 65.5
+  const inRearAlcove = z > 54.0 && z < 65.2 && Math.abs(x) < 5.5;
+  const rimEffectiveR = inRearAlcove ? Math.max(0, r - 4.0) : r;
   let rim = 0;
-  if (rimEffectiveR > 60.0) {
-    const t = Math.min(1, (rimEffectiveR - 60.0) / 28);
+  if (rimEffectiveR > 61.0) {
+    const t = Math.min(1, (rimEffectiveR - 61.0) / 26);
     const smooth = t * t * (3 - 2 * t);
-    rim = smooth * 18.0 + Math.sin(Math.atan2(z, x) * 6) * smooth * 2.2;
+    rim = smooth * 21.0 + Math.sin(Math.atan2(z, x) * 6) * smooth * 2.2;
   }
 
   const centerFade = Math.min(1, Math.max(0, (r - 8) / 14));
@@ -160,53 +169,10 @@ function buildSignTexture(title: string, subtitle: string, bg: string, border: s
   return tex;
 }
 
-function buildAdminPedestalPreviewTexture() {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 128;
-  const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#09090b';
-  ctx.fillRect(0, 0, 256, 128);
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 8;
-  ctx.strokeRect(8, 8, 240, 112);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 54px monospace';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('AdMiN', 128, 66);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-function buildBetaBadgePedestalPreviewTexture() {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 128;
-  const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#991b1b';
-  ctx.fillRect(0, 0, 256, 128);
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 8;
-  ctx.strokeRect(8, 8, 240, 112);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 40px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('BETA', 128, 46);
-  ctx.font = 'bold 34px sans-serif';
-  ctx.fillText('TESTER', 128, 88);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
-}
-
 function createListBoardGroup(
   title: string,
   names: string[],
+  slotCount: number,
   bg: string,
   border: string,
   trimMat: THREE.Material,
@@ -217,62 +183,83 @@ function createListBoardGroup(
   const group = new THREE.Group();
 
   // Wall-mounting back plate
-  const backPlate = new THREE.Mesh(track(new THREE.BoxGeometry(2.44, 1.56, 0.08)), trimMat);
+  const backPlate = new THREE.Mesh(track(new THREE.BoxGeometry(2.68, 1.66, 0.08)), trimMat);
   backPlate.position.set(0, 0, -0.04);
   group.add(backPlate);
 
   // Wooden frame
-  const frameBox = new THREE.Mesh(track(new THREE.BoxGeometry(2.36, 1.48, 0.06)), woodMat);
+  const frameBox = new THREE.Mesh(track(new THREE.BoxGeometry(2.6, 1.58, 0.06)), woodMat);
   frameBox.position.set(0, 0, 0);
   group.add(frameBox);
 
   // Decorative top cap
-  const roofCap = new THREE.Mesh(track(new THREE.BoxGeometry(2.52, 0.12, 0.18)), roofSlateMat);
-  roofCap.position.set(0, 0.78, 0.04);
+  const roofCap = new THREE.Mesh(track(new THREE.BoxGeometry(2.76, 0.12, 0.18)), roofSlateMat);
+  roofCap.position.set(0, 0.84, 0.04);
   group.add(roofCap);
 
   // Decorative bottom ledge
-  const baseLedge = new THREE.Mesh(track(new THREE.BoxGeometry(2.46, 0.08, 0.14)), trimMat);
-  baseLedge.position.set(0, -0.76, 0.03);
+  const baseLedge = new THREE.Mesh(track(new THREE.BoxGeometry(2.7, 0.08, 0.14)), trimMat);
+  baseLedge.position.set(0, -0.82, 0.03);
   group.add(baseLedge);
 
   const c = document.createElement('canvas');
-  c.width = 512;
-  c.height = 320;
+  c.width = 768;
+  c.height = 480;
   const ctx = c.getContext('2d')!;
   ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, 512, 320);
+  ctx.fillRect(0, 0, 768, 480);
   ctx.strokeStyle = border;
   ctx.lineWidth = 8;
-  ctx.strokeRect(8, 8, 496, 304);
+  ctx.strokeRect(8, 8, 752, 464);
 
   // Header Title
   ctx.fillStyle = border;
-  ctx.font = 'bold 36px sans-serif';
+  ctx.font = 'bold 34px sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(title, 256, 52);
+  ctx.fillText(`${title} (${slotCount} SLOTS)`, 384, 44);
 
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+  ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.moveTo(36, 86);
-  ctx.lineTo(476, 86);
+  ctx.moveTo(28, 74);
+  ctx.lineTo(740, 74);
   ctx.stroke();
 
-  // Names list
-  ctx.font = 'bold 28px monospace';
-  ctx.fillStyle = '#ffffff';
-  names.forEach((name, idx) => {
-    ctx.fillText(`${idx + 1}. ${name}`, 256, 136 + idx * 58);
-  });
+  // Multi-column slot grid (2 cols x 10 rows for 20 Devs; 5 cols x 10 rows for 50 Beta Testers)
+  const cols = slotCount > 24 ? 5 : 2;
+  const rows = Math.ceil(slotCount / cols);
+  const padX = 24;
+  const usableW = 768 - padX * 2;
+  const colW = usableW / cols;
+  const startY = 92;
+  const rowH = (480 - startY - 22) / rows;
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.font = slotCount > 24 ? 'bold 15px monospace' : 'bold 21px monospace';
+
+  for (let i = 0; i < slotCount; i++) {
+    const col = Math.floor(i / rows);
+    const row = i % rows;
+    const x = padX + col * colW + 4;
+    const y = startY + row * rowH + rowH * 0.5;
+    const entry = names[i];
+    if (entry) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(`${i + 1}.${entry}`, x, y, colW - 8);
+    } else {
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.fillText(`${i + 1}. ---`, x, y, colW - 8);
+    }
+  }
 
   const tex = track(new THREE.CanvasTexture(c));
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
 
   const screen = new THREE.Mesh(
-    track(new THREE.PlaneGeometry(2.22, 1.32)),
+    track(new THREE.PlaneGeometry(2.46, 1.44)),
     track(new THREE.MeshBasicMaterial({ map: tex })),
   );
   screen.position.set(0, 0, 0.035);
@@ -976,32 +963,22 @@ export function buildCanopyWorld(
   mirrorSign.rotation.y = -Math.PI / 2;
   sakuraGroup.add(mirrorSign);
 
-  // Secret Hidden Ground Hole BEHIND the Back of the Stump (x = 0, z = 66.0, open crater in the ground!)
-  const pitZ = 66.0;
-  const pitGroundY = groundHeightAt(hubX, pitZ); // ~-0.6m open recessed pit behind the stump
-  addBox(4.8, 0.35, 4.6, new THREE.Vector3(hubX, pitGroundY - 0.05, pitZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  // Secret Hidden Ground Hole BEHIND the Back of the Stump (x = 0, z = 63.8)
+  const pitZ = 63.8;
+  const pitGroundY = groundHeightAt(hubX, pitZ);
+  addBox(4.8, 0.35, 4.4, new THREE.Vector3(hubX, pitGroundY - 0.05, pitZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
 
-  // Camouflage foliage clusters tucked around the outer rim behind the stump (non-colliding!)
-  const camoGeo = track(new THREE.DodecahedronGeometry(0.95, 0));
-  [
-    new THREE.Vector3(-2.6, pitGroundY + 2.1, pitZ - 1.6),
-    new THREE.Vector3(2.6, pitGroundY + 2.1, pitZ - 1.6),
-    new THREE.Vector3(-2.4, pitGroundY + 1.9, pitZ + 1.5),
-    new THREE.Vector3(2.4, pitGroundY + 1.9, pitZ + 1.5),
-  ].forEach((pos, idx) => {
-    const bush = new THREE.Mesh(camoGeo, idx % 2 === 0 ? sakuraMat : barkMat);
-    bush.position.copy(pos);
-    bush.scale.set(1.25, 0.85, 1.05);
-    bush.rotation.set(0.2, idx * 0.9, 0.15);
-    sakuraGroup.add(bush);
-  });
+  // Solid Stone Enclosure & Sealed Rear Canyon Barrier behind the stump so players CANNOT escape out the back!
+  addBox(12.0, 22.0, 2.2, new THREE.Vector3(hubX, pitGroundY + 9.0, pitZ + 3.2), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  addBox(2.0, 14.0, 6.2, new THREE.Vector3(hubX - 4.6, pitGroundY + 5.5, pitZ + 0.2), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  addBox(2.0, 14.0, 6.2, new THREE.Vector3(hubX + 4.6, pitGroundY + 5.5, pitZ + 0.2), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
 
-  const secretLight = new THREE.PointLight(0xff3b3b, 2.6, 12, 1.8);
+  const secretLight = new THREE.PointLight(0xff3b3b, 2.8, 13, 1.8);
   secretLight.position.set(hubX, pitGroundY + 2.8, pitZ);
   sakuraGroup.add(secretLight);
 
-  // Button #1 (Secret Ground Button behind stump): Red BETA TESTER Shirt
-  const shirtPedestalPos = new THREE.Vector3(hubX, pitGroundY + 0.52, pitZ + 0.2);
+  // Kept Button: Secret Red BETA TESTER Shirt Button + Mannequin directly behind the stump!
+  const shirtPedestalPos = new THREE.Vector3(hubX, pitGroundY + 0.52, pitZ + 0.15);
   addBox(0.95, 0.82, 0.95, shirtPedestalPos, new THREE.Euler(0, 0, 0), stoneMat, 'stone');
 
   const redBtnMat = track(
@@ -1019,8 +996,9 @@ export function buildCanopyWorld(
 
   buttons.push({
     id: 'beta_shirt',
+    modeFilter: 'sakura',
     worldPos: new THREE.Vector3(shirtPedestalPos.x, shirtBtnBaseY, shirtPedestalPos.z),
-    radius: 0.48,
+    radius: 0.52,
     capMesh: shirtBtnMesh,
     baseY: shirtBtnBaseY,
     pressAnim: 0,
@@ -1033,103 +1011,69 @@ export function buildCanopyWorld(
   });
   setGorillaCosmetics(shirtMannequin, 'beta_tester', null);
   shirtMannequin.root.scale.setScalar(0.88);
-  shirtMannequin.root.position.set(hubX, shirtBtnBaseY + 1.02, shirtPedestalPos.z + 0.25);
-  shirtMannequin.root.rotation.y = Math.PI; // Faces viewer approaching from behind the stump
+  shirtMannequin.root.position.set(hubX, shirtBtnBaseY + 1.02, shirtPedestalPos.z + 0.2);
+  shirtMannequin.root.rotation.y = Math.PI;
   sakuraGroup.add(shirtMannequin.root);
 
   const shirtSignTex = track(
-    buildSignTexture('BETA TESTER', 'TOUCH RED BUTTON', '#450a0a', '#ef4444', '#ffffff'),
+    buildSignTexture('BETA TESTER', 'TOUCH RED BUTTON FOR SHIRT', '#450a0a', '#ef4444', '#ffffff'),
   );
   const shirtSign = new THREE.Mesh(
     track(new THREE.PlaneGeometry(1.9, 0.7)),
     track(new THREE.MeshBasicMaterial({ map: shirtSignTex })),
   );
-  shirtSign.position.set(hubX, shirtBtnBaseY + 2.05, shirtPedestalPos.z + 0.55);
+  shirtSign.position.set(hubX, shirtBtnBaseY + 2.05, shirtPedestalPos.z + 0.45);
   shirtSign.rotation.y = Math.PI;
   sakuraGroup.add(shirtSign);
 
-  // Button #2 (Owner / AdMiN Only Button in Start Hub): Black-and-White Pedestal
-  const adminPedestalPos = new THREE.Vector3(hubX + 3.85, hubDeckY + 0.65, hubZ + 2.8);
-  const bwFrameMat = track(
-    new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.4, metalness: 0.35, flatShading: true }),
+  // Start Hub Menu Button (Stationed in-world menu & RGB 1-10 + Cosmetics!)
+  const sakuraMenuPedestalPos = new THREE.Vector3(hubX - 3.6, hubDeckY + 0.62, hubZ - 3.6);
+  const menuPedMat = track(
+    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.45, metalness: 0.35, flatShading: true }),
   );
-  const bwTrimMat = track(
-    new THREE.MeshStandardMaterial({ color: 0xf8fafc, emissive: 0xffffff, emissiveIntensity: 0.28, roughness: 0.35 }),
+  const menuBtnGlowMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.9,
+      roughness: 0.3,
+    }),
   );
-  addBox(0.95, 0.82, 0.95, adminPedestalPos, new THREE.Euler(0, 0, 0), bwFrameMat, 'stone');
-  const adminBtnMesh = new THREE.Mesh(track(new THREE.CylinderGeometry(0.24, 0.26, 0.14, 12)), bwTrimMat);
-  const adminBtnBaseY = adminPedestalPos.y + 0.48;
-  adminBtnMesh.position.set(adminPedestalPos.x, adminBtnBaseY, adminPedestalPos.z);
-  sakuraGroup.add(adminBtnMesh);
+  addBox(0.86, 0.78, 0.86, sakuraMenuPedestalPos, new THREE.Euler(0, 0, 0), menuPedMat, 'stone');
+  const sakuraMenuBtnMesh = new THREE.Mesh(
+    track(new THREE.CylinderGeometry(0.24, 0.26, 0.14, 14)),
+    menuBtnGlowMat,
+  );
+  const sakuraMenuBtnBaseY = sakuraMenuPedestalPos.y + 0.46;
+  sakuraMenuBtnMesh.position.set(sakuraMenuPedestalPos.x, sakuraMenuBtnBaseY, sakuraMenuPedestalPos.z);
+  sakuraGroup.add(sakuraMenuBtnMesh);
 
   buttons.push({
-    id: 'admin_badge',
-    worldPos: new THREE.Vector3(adminPedestalPos.x, adminBtnBaseY, adminPedestalPos.z),
-    radius: 0.44,
-    capMesh: adminBtnMesh,
-    baseY: adminBtnBaseY,
+    id: 'menu_button',
+    modeFilter: 'sakura',
+    worldPos: new THREE.Vector3(sakuraMenuPedestalPos.x, sakuraMenuBtnBaseY, sakuraMenuPedestalPos.z),
+    radius: 0.5,
+    capMesh: sakuraMenuBtnMesh,
+    baseY: sakuraMenuBtnBaseY,
     pressAnim: 0,
     cooldown: 0,
   });
 
-  const miniAdminTex = track(buildAdminPedestalPreviewTexture());
-  const miniAdminShowcase = new THREE.Mesh(
-    track(new THREE.BoxGeometry(0.62, 0.32, 0.08)),
-    track(new THREE.MeshBasicMaterial({ map: miniAdminTex })),
+  const sakuraMenuSignTex = track(
+    buildSignTexture('START MENU', 'PRESS FOR RGB · MODES · COSMETICS', '#0f172a', '#f59e0b', '#fef3c7'),
   );
-  miniAdminShowcase.position.set(adminPedestalPos.x, hubDeckY + 1.72, adminPedestalPos.z);
-  sakuraGroup.add(miniAdminShowcase);
+  const sakuraMenuSign = new THREE.Mesh(
+    track(new THREE.PlaneGeometry(1.72, 0.56)),
+    track(new THREE.MeshBasicMaterial({ map: sakuraMenuSignTex })),
+  );
+  sakuraMenuSign.position.set(sakuraMenuPedestalPos.x, sakuraMenuBtnBaseY + 0.58, sakuraMenuPedestalPos.z);
+  sakuraMenuSign.rotation.y = 0.45;
+  sakuraGroup.add(sakuraMenuSign);
 
-  const adminSignTex = track(
-    buildSignTexture('AdMiN BADGE', 'OWNER ONLY BUTTON', '#09090b', '#ffffff', '#ffffff'),
-  );
-  const adminSign = new THREE.Mesh(
-    track(new THREE.PlaneGeometry(1.75, 0.65)),
-    track(new THREE.MeshBasicMaterial({ map: adminSignTex })),
-  );
-  adminSign.position.set(adminPedestalPos.x, hubDeckY + 2.35, adminPedestalPos.z);
-  adminSign.rotation.y = -Math.PI * 0.72;
-  sakuraGroup.add(adminSign);
-
-  // Button #3 (Code-Gated BETA TESTER Badge Button in Start Hub Left)
-  const betaBadgePedestalPos = new THREE.Vector3(hubX - 3.85, hubDeckY + 0.65, hubZ + 2.8);
-  addBox(0.95, 0.82, 0.95, betaBadgePedestalPos, new THREE.Euler(0, 0, 0), redBtnMat, 'stone');
-  const betaBadgeBtnMesh = new THREE.Mesh(
-    track(new THREE.CylinderGeometry(0.24, 0.26, 0.14, 12)),
-    bwTrimMat,
-  );
-  const betaBadgeBtnBaseY = betaBadgePedestalPos.y + 0.48;
-  betaBadgeBtnMesh.position.set(betaBadgePedestalPos.x, betaBadgeBtnBaseY, betaBadgePedestalPos.z);
-  sakuraGroup.add(betaBadgeBtnMesh);
-
-  buttons.push({
-    id: 'beta_badge',
-    worldPos: new THREE.Vector3(betaBadgePedestalPos.x, betaBadgeBtnBaseY, betaBadgePedestalPos.z),
-    radius: 0.44,
-    capMesh: betaBadgeBtnMesh,
-    baseY: betaBadgeBtnBaseY,
-    pressAnim: 0,
-    cooldown: 0,
-  });
-
-  const miniBetaBadgeTex = track(buildBetaBadgePedestalPreviewTexture());
-  const miniBetaBadgeShowcase = new THREE.Mesh(
-    track(new THREE.BoxGeometry(0.64, 0.34, 0.08)),
-    track(new THREE.MeshBasicMaterial({ map: miniBetaBadgeTex })),
-  );
-  miniBetaBadgeShowcase.position.set(betaBadgePedestalPos.x, hubDeckY + 1.72, betaBadgePedestalPos.z);
-  sakuraGroup.add(miniBetaBadgeShowcase);
-
-  const betaBadgeSignTex = track(
-    buildSignTexture('BETA TESTER BADGE', 'UNLOCK WITH BETA CODE', '#450a0a', '#ffffff', '#ffffff'),
-  );
-  const betaBadgeSign = new THREE.Mesh(
-    track(new THREE.PlaneGeometry(1.9, 0.65)),
-    track(new THREE.MeshBasicMaterial({ map: betaBadgeSignTex })),
-  );
-  betaBadgeSign.position.set(betaBadgePedestalPos.x, hubDeckY + 2.35, betaBadgePedestalPos.z);
-  betaBadgeSign.rotation.y = Math.PI * 0.72;
-  sakuraGroup.add(betaBadgeSign);
+  const menuAnchorSakura: WorldAnchorPose = {
+    pos: new THREE.Vector3(hubX - 2.35, hubDeckY + 1.92, hubZ - 3.95),
+    rotY: 0.38,
+  };
 
   // Warm Hub Lantern
   const hubLantern = new THREE.Mesh(track(new THREE.CylinderGeometry(0.36, 0.36, 0.85, 8)), lanternMat);
@@ -1152,20 +1096,67 @@ export function buildCanopyWorld(
     1.12,
   );
 
-  // 5. Twin Pinch Walls ("Pinch Chimney") at West Arena (-32, y, 16)
-  const pinchZ = 16.0;
-  const pinchLeftX = -33.2;
-  const pinchRightX = -30.7;
-  addBox(0.6, 13.0, 7.4, new THREE.Vector3(pinchLeftX, 6.5, pinchZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
-  addBox(0.6, 13.0, 7.4, new THREE.Vector3(pinchRightX, 6.5, pinchZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
-  addBox(1.2, 1.4, 7.8, new THREE.Vector3(pinchLeftX - 0.35, 0.7, pinchZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
-  addBox(1.2, 1.4, 7.8, new THREE.Vector3(pinchRightX + 0.35, 0.7, pinchZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
-  addBox(5.2, 0.45, 7.8, new THREE.Vector3(pinchLeftX - 1.8, 13.1, pinchZ), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
+  // 4b. Wooden Start House (Cabin right near Start Hub at (-12.5, y, 44.5)) with Report/Mute/Admin Player Board inside!
+  const houseX = -13.0;
+  const houseZ = 44.5;
+  const houseGroundY = groundHeightAt(houseX, houseZ);
+  const houseDeckY = houseGroundY + 0.55;
+  // Foundation stilts & solid wood floor deck
+  addBox(8.6, 1.8, 7.4, new THREE.Vector3(houseX, houseGroundY + 0.1, houseZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  addBox(8.8, 0.42, 7.6, new THREE.Vector3(houseX, houseDeckY + 0.55, houseZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
+  // Entry steps facing toward Start Hub (+Z)
+  addBox(3.4, 0.36, 2.2, new THREE.Vector3(houseX, houseDeckY + 0.18, houseZ + 4.4), new THREE.Euler(0.24, 0, 0), woodMat, 'wood');
+  // Cabin Left, Right, Back & Front-Doorway Walls
+  addBox(0.45, 3.8, 7.4, new THREE.Vector3(houseX - 4.15, houseDeckY + 2.6, houseZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
+  addBox(0.45, 3.8, 7.4, new THREE.Vector3(houseX + 4.15, houseDeckY + 2.6, houseZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
+  addBox(8.6, 3.8, 0.45, new THREE.Vector3(houseX, houseDeckY + 2.6, houseZ - 3.55), new THREE.Euler(0, 0, 0), woodMat, 'wood');
+  addBox(2.6, 3.8, 0.45, new THREE.Vector3(houseX - 3.0, houseDeckY + 2.6, houseZ + 3.55), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
+  addBox(2.6, 3.8, 0.45, new THREE.Vector3(houseX + 3.0, houseDeckY + 2.6, houseZ + 3.55), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
+  addBox(3.6, 0.9, 0.45, new THREE.Vector3(houseX, houseDeckY + 4.05, houseZ + 3.55), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
+  // Pitched Slanted Cabin Roof
+  addBox(5.6, 0.35, 8.4, new THREE.Vector3(houseX - 2.35, houseDeckY + 5.15, houseZ), new THREE.Euler(0, 0, 0.34), roofSlateMat, 'stone');
+  addBox(5.6, 0.35, 8.4, new THREE.Vector3(houseX + 2.35, houseDeckY + 5.15, houseZ), new THREE.Euler(0, 0, -0.34), roofSlateMat, 'stone');
 
-  // 6. East Wall-Run Plank Corridor & Launch Ramp
-  addBox(0.55, 6.4, 14.0, new THREE.Vector3(35.0, 3.6, 8.0), new THREE.Euler(0, -0.18, 0.34), woodMat, 'wood', 1.1);
-  addBox(0.55, 7.0, 13.5, new THREE.Vector3(38.0, 6.2, -11.0), new THREE.Euler(0, 0.22, 0.28), woodMat, 'wood', 1.12);
-  addBox(4.6, 0.45, 8.5, new THREE.Vector3(27.0, 1.7, 21.0), new THREE.Euler(-0.44, 0.22, 0), crimsonWoodMat, 'wood', 1.16);
+  const houseSignTex = track(
+    buildSignTexture('START HOUSE', 'PLAYER REPORT & MUTE BOARD INSIDE', '#181116', '#f59e0b', '#fef3c7'),
+  );
+  const houseSignMesh = new THREE.Mesh(
+    track(new THREE.PlaneGeometry(3.2, 0.72)),
+    track(new THREE.MeshBasicMaterial({ map: houseSignTex })),
+  );
+  houseSignMesh.position.set(houseX, houseDeckY + 4.08, houseZ + 3.82);
+  sakuraGroup.add(houseSignMesh);
+
+  const houseLamp = new THREE.PointLight(0xffb454, 1.35, 11, 2);
+  houseLamp.position.set(houseX, houseDeckY + 3.85, houseZ);
+  sakuraGroup.add(houseLamp);
+  lanternLights.push(houseLamp);
+
+  const houseBoardAnchorSakura: WorldAnchorPose = {
+    pos: new THREE.Vector3(houseX, houseDeckY + 2.38, houseZ - 3.16),
+    rotY: 0,
+  };
+
+  // 5. Twin Pinch Walls ("Pinch Chimney") at West Arena (-32, y, 16) — wider spacing & solidly grounded!
+  const pinchZ = 16.0;
+  const pinchLeftX = -34.2;
+  const pinchRightX = -29.4;
+  const pinchLeftGy = groundHeightAt(pinchLeftX, pinchZ);
+  const pinchRightGy = groundHeightAt(pinchRightX, pinchZ);
+  addBox(0.65, 15.0, 7.6, new THREE.Vector3(pinchLeftX, pinchLeftGy + 6.0, pinchZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
+  addBox(0.65, 15.0, 7.6, new THREE.Vector3(pinchRightX, pinchRightGy + 6.0, pinchZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
+  addBox(1.3, 2.4, 8.0, new THREE.Vector3(pinchLeftX - 0.35, pinchLeftGy - 0.2, pinchZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  addBox(1.3, 2.4, 8.0, new THREE.Vector3(pinchRightX + 0.35, pinchRightGy - 0.2, pinchZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
+  addBox(6.6, 0.45, 8.0, new THREE.Vector3((pinchLeftX + pinchRightX) * 0.5, Math.max(pinchLeftGy, pinchRightGy) + 13.6, pinchZ), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
+
+  // 6. East Wall-Run Plank Corridor & Launch Ramp — cleanly grounded with wide spacing!
+  const wallEastA_gy = groundHeightAt(34.5, 8.0);
+  const wallEastB_gy = groundHeightAt(39.5, -11.0);
+  addBox(0.65, 8.6, 14.0, new THREE.Vector3(34.5, wallEastA_gy + 3.0, 8.0), new THREE.Euler(0, -0.18, 0.22), woodMat, 'wood', 1.1);
+  addBox(1.2, 2.2, 14.2, new THREE.Vector3(34.5, wallEastA_gy - 0.4, 8.0), new THREE.Euler(0, -0.18, 0), stoneMat, 'stone');
+  addBox(0.65, 9.4, 13.5, new THREE.Vector3(39.5, wallEastB_gy + 3.4, -11.0), new THREE.Euler(0, 0.22, 0.2), woodMat, 'wood', 1.12);
+  addBox(1.2, 2.2, 13.7, new THREE.Vector3(39.5, wallEastB_gy - 0.4, -11.0), new THREE.Euler(0, 0.22, 0), stoneMat, 'stone');
+  addBox(4.6, 0.45, 8.5, new THREE.Vector3(27.0, groundHeightAt(27.0, 21.0) + 1.5, 21.0), new THREE.Euler(-0.44, 0.22, 0), crimsonWoodMat, 'wood', 1.16);
 
   // 7. All Inside-Map Satellite Sakura Trees
   const insideTrees = [
@@ -1285,22 +1276,22 @@ export function buildCanopyWorld(
   const ropeMeshA = new THREE.Mesh(track(new THREE.TubeGeometry(ropeSpanA, 22, 0.05, 5, false)), ropeMat);
   sakuraGroup.add(ropeMeshA);
 
-  // 10. Tall Pushable Canyon Perimeter Cliff Walls
+  // 10. Tall Pushable Canyon Perimeter Cliff Walls — tilted 75 degrees cleanly all 360 deg with zero gaps!
   const perimeterSegs = 36;
-  const perimeterRadius = 68.0;
+  const perimeterRadius = 74.5;
   for (let i = 0; i < perimeterSegs; i++) {
     const angle = (i / perimeterSegs) * Math.PI * 2;
     const wx = Math.cos(angle) * perimeterRadius;
     const wz = Math.sin(angle) * perimeterRadius;
     const gy = groundHeightAt(wx, wz);
-    const wallHeight = 56.0 + (i % 3) * 2.5;
+    const wallHeight = 58.0 + (i % 3) * 2.0;
     const yawToCenter = Math.atan2(-wx, -wz);
     addBox(
-      12.6,
+      15.2,
       wallHeight,
-      3.0,
-      new THREE.Vector3(wx, gy + wallHeight * 0.48 - 1.2, wz),
-      new THREE.Euler(0.06, yawToCenter, 0),
+      3.4,
+      new THREE.Vector3(wx, gy + wallHeight * 0.44 - 2.6, wz),
+      new THREE.Euler(-0.2618, yawToCenter, 0, 'YXZ'),
       stoneMat,
       'stone',
       1.14,
@@ -1401,7 +1392,7 @@ export function buildCanopyWorld(
   const petals = new THREE.Points(petalGeo, petalMat);
   sakuraGroup.add(petals);
 
-  // Connected Parkour Waypoints for Sakura Infection AI Wayfinder
+  // Connected Parkour Waypoints for Sakura Tag & Comp Tag AI Wayfinder (outside Start Hub)
   const sakuraPerches: THREE.Vector3[] = [
     new THREE.Vector3(-4.0, 0.8, 18.0),
     new THREE.Vector3(19.5, 4.2, -13.5),
@@ -1412,7 +1403,6 @@ export function buildCanopyWorld(
     new THREE.Vector3(-34.0, 8.0, -28.0),
     new THREE.Vector3(27.0, 2.5, 21.0),
     new THREE.Vector3(0.0, 4.0, 38.0),
-    new THREE.Vector3(0.0, 9.8, 55.5),
   ];
 
   // Massive Shadow Hunt Corridor + 6 Hiding Rooms Waypoint List
@@ -1440,39 +1430,59 @@ export function buildCanopyWorld(
   }
   const aiPerches: THREE.Vector3[] = [...sakuraPerches];
 
-  // 13. Devs & Beta Testers Boards mounted next to each other on the LEFT wall of Start Hub!
-  const devsBoardSakura = createListBoardGroup('DEVELOPERS', ['dat1dudeykvr', 'lake'], '#181116', '#f59e0b', crimsonWoodMat, woodMat, roofSlateMat, track);
-  devsBoardSakura.position.set(hubX - 5.33, hubDeckY + 2.05, hubZ - 1.5);
+  // 13. Devs (20 slots, incl. indigo) & Beta Testers (50 slots) Boards side-by-side on the LEFT wall of Start Hub!
+  const devsBoardSakura = createListBoardGroup(
+    'DEVELOPERS',
+    ['dat1dudeykvr', 'lake', 'indigo'],
+    20,
+    '#181116',
+    '#f59e0b',
+    crimsonWoodMat,
+    woodMat,
+    roofSlateMat,
+    track,
+  );
+  devsBoardSakura.position.set(hubX - 5.33, hubDeckY + 2.08, hubZ - 1.55);
   devsBoardSakura.rotation.y = Math.PI / 2;
   sakuraGroup.add(devsBoardSakura);
 
-  const betaBoardSakura = createListBoardGroup('BETA TESTERS', ['indigo', 'collin', 'xander'], '#12060a', '#ef4444', crimsonWoodMat, woodMat, roofSlateMat, track);
-  betaBoardSakura.position.set(hubX - 5.33, hubDeckY + 2.05, hubZ + 1.5);
+  const betaBoardSakura = createListBoardGroup(
+    'BETA TESTERS',
+    ['collin', 'xander'],
+    50,
+    '#12060a',
+    '#ef4444',
+    crimsonWoodMat,
+    woodMat,
+    roofSlateMat,
+    track,
+  );
+  betaBoardSakura.position.set(hubX - 5.33, hubDeckY + 2.08, hubZ + 1.65);
   betaBoardSakura.rotation.y = Math.PI / 2;
   sakuraGroup.add(betaBoardSakura);
 
-  // Scoreboard stand
-  const boardPos = new THREE.Vector3(0, hubDeckY + 0.25, hubZ - 4.6);
+  // Scoreboard mounted high ABOVE the Start Hub exit arch so doorway is completely clear!
+  const boardPos = new THREE.Vector3(0, hubDeckY + 3.45, hubZ - 4.9);
   const boardGroup = new THREE.Group();
   boardGroup.position.copy(boardPos);
   boardGroup.rotation.y = 0;
   sakuraGroup.add(boardGroup);
 
-  const postGeo = track(new THREE.CylinderGeometry(0.09, 0.11, 2.2, 6));
-  const leftPost = new THREE.Mesh(postGeo, crimsonWoodMat);
-  leftPost.position.set(-1.25, 1.1, 0);
+  const bracketGeo = track(new THREE.CylinderGeometry(0.08, 0.08, 0.85, 6));
+  const leftPost = new THREE.Mesh(bracketGeo, crimsonWoodMat);
+  leftPost.position.set(-1.15, 0.85, 0);
   boardGroup.add(leftPost);
 
-  const rightPost = new THREE.Mesh(postGeo, crimsonWoodMat);
-  rightPost.position.set(1.25, 1.1, 0);
+  const rightPost = new THREE.Mesh(bracketGeo, crimsonWoodMat);
+  rightPost.position.set(1.15, 0.85, 0);
   boardGroup.add(rightPost);
 
-  const frameBox = new THREE.Mesh(track(new THREE.BoxGeometry(2.8, 1.65, 0.14)), woodMat);
-  frameBox.position.set(0, 1.65, 0);
+  const frameBox = new THREE.Mesh(track(new THREE.BoxGeometry(2.75, 1.48, 0.14)), woodMat);
+  frameBox.position.set(0, 0, 0);
   boardGroup.add(frameBox);
 
-  const roofCap = new THREE.Mesh(track(new THREE.BoxGeometry(3.1, 0.16, 0.44)), roofSlateMat);
-  roofCap.position.set(0, 2.52, 0.04);
+  const roofCap = new THREE.Mesh(track(new THREE.BoxGeometry(3.0, 0.14, 0.38)), roofSlateMat);
+  roofCap.position.set(0, 0.78, 0.04);
   boardGroup.add(roofCap);
 
   const sbCanvas = document.createElement('canvas');
@@ -1482,10 +1492,10 @@ export function buildCanopyWorld(
   const sbTex = track(new THREE.CanvasTexture(sbCanvas));
   sbTex.colorSpace = THREE.SRGBColorSpace;
   const sbScreen = new THREE.Mesh(
-    track(new THREE.PlaneGeometry(2.58, 1.45)),
+    track(new THREE.PlaneGeometry(2.55, 1.32)),
     track(new THREE.MeshBasicMaterial({ map: sbTex })),
   );
-  sbScreen.position.set(0, 1.65, 0.08);
+  sbScreen.position.set(0, 0, 0.08);
   boardGroup.add(sbScreen);
 
   // ============================================================================
@@ -1741,7 +1751,7 @@ export function buildCanopyWorld(
 
   // Airlock Flashlight Warning Sign & Live Room Roster Monitor Screen inside Spawn Airlock
   const hallHintTex = track(
-    buildSignTexture('SHADOW HUNT FACILITY', 'NO TIMER · PRESS [A] LIGHT · HIDE IN ROOMS', '#140509', '#ef4444', '#fecaca'),
+    buildSignTexture('SHADOW HUNT FACILITY', '3:00 TIMER · PRESS [A] LIGHT · HIDE IN ROOMS', '#140509', '#ef4444', '#fecaca'),
   );
   const hallHintSign = new THREE.Mesh(
     track(new THREE.PlaneGeometry(4.2, 0.85)),
@@ -1757,14 +1767,74 @@ export function buildCanopyWorld(
   hallMonitorScreen.position.set(-4.7, 2.05, 76.12);
   hallwayGroup.add(hallMonitorScreen);
 
-  // Devs & Beta Testers Boards mounted next to each other on the LEFT wall of Shadow Hunt Airlock!
-  const devsBoardHall = createListBoardGroup('DEVELOPERS', ['dat1dudeykvr', 'lake'], '#181116', '#f59e0b', hallTrimMat, woodMat, roofSlateMat, track);
-  devsBoardHall.position.set(-6.93, 2.05, 81.5);
+  // Airlock Menu Button + Stationed Menu Anchor
+  const hallMenuPedestalPos = new THREE.Vector3(5.4, 0.42, 78.0);
+  addBox(0.86, 0.78, 0.86, hallMenuPedestalPos, new THREE.Euler(0, 0, 0), menuPedMat, 'stone', 1.0, hallwayGroup, false, hallwayColliders);
+  const hallMenuBtnMesh = new THREE.Mesh(
+    track(new THREE.CylinderGeometry(0.24, 0.26, 0.14, 14)),
+    menuBtnGlowMat,
+  );
+  const hallMenuBtnBaseY = hallMenuPedestalPos.y + 0.46;
+  hallMenuBtnMesh.position.set(hallMenuPedestalPos.x, hallMenuBtnBaseY, hallMenuPedestalPos.z);
+  hallwayGroup.add(hallMenuBtnMesh);
+
+  buttons.push({
+    id: 'menu_button',
+    modeFilter: 'shadow_hunt',
+    worldPos: new THREE.Vector3(hallMenuPedestalPos.x, hallMenuBtnBaseY, hallMenuPedestalPos.z),
+    radius: 0.5,
+    capMesh: hallMenuBtnMesh,
+    baseY: hallMenuBtnBaseY,
+    pressAnim: 0,
+    cooldown: 0,
+  });
+
+  const hallMenuSign = new THREE.Mesh(
+    track(new THREE.PlaneGeometry(1.72, 0.56)),
+    track(new THREE.MeshBasicMaterial({ map: sakuraMenuSignTex })),
+  );
+  hallMenuSign.position.set(hallMenuPedestalPos.x, hallMenuBtnBaseY + 0.58, hallMenuPedestalPos.z);
+  hallMenuSign.rotation.y = -0.35;
+  hallwayGroup.add(hallMenuSign);
+
+  const menuAnchorHall: WorldAnchorPose = {
+    pos: new THREE.Vector3(4.5, 2.05, 76.2),
+    rotY: -0.22,
+  };
+
+  const houseBoardAnchorHall: WorldAnchorPose = {
+    pos: new THREE.Vector3(6.92, 2.05, 84.5),
+    rotY: -Math.PI / 2,
+  };
+
+  // Devs (20 slots, incl. indigo) & Beta Testers (50 slots) Boards side-by-side on LEFT wall of Shadow Hunt Airlock!
+  const devsBoardHall = createListBoardGroup(
+    'DEVELOPERS',
+    ['dat1dudeykvr', 'lake', 'indigo'],
+    20,
+    '#181116',
+    '#f59e0b',
+    hallTrimMat,
+    woodMat,
+    roofSlateMat,
+    track,
+  );
+  devsBoardHall.position.set(-6.93, 2.05, 81.2);
   devsBoardHall.rotation.y = Math.PI / 2;
   hallwayGroup.add(devsBoardHall);
 
-  const betaBoardHall = createListBoardGroup('BETA TESTERS', ['indigo', 'collin', 'xander'], '#12060a', '#ef4444', hallTrimMat, woodMat, roofSlateMat, track);
-  betaBoardHall.position.set(-6.93, 2.05, 84.5);
+  const betaBoardHall = createListBoardGroup(
+    'BETA TESTERS',
+    ['collin', 'xander'],
+    50,
+    '#12060a',
+    '#ef4444',
+    hallTrimMat,
+    woodMat,
+    roofSlateMat,
+    track,
+  );
+  betaBoardHall.position.set(-6.93, 2.05, 84.6);
   betaBoardHall.rotation.y = Math.PI / 2;
   hallwayGroup.add(betaBoardHall);
 
@@ -1885,7 +1955,7 @@ export function buildCanopyWorld(
   const getSpawnPos = (mode: GameMode) =>
     mode === 'shadow_hunt' ? shadowSpawnPos : sakuraSpawnPos;
 
-  const getBoundsRadius = () => (activeMode === 'shadow_hunt' ? 105.0 : 71.5);
+  const getBoundsRadius = () => (activeMode === 'shadow_hunt' ? 105.0 : 66.8);
 
   const isInHidingRoom = (pos: THREE.Vector3): boolean => {
     for (const rm of hidingRoomsMeta) {
@@ -1967,8 +2037,14 @@ export function buildCanopyWorld(
     sbCtx.textAlign = 'left';
     sbCtx.fillStyle = isHorror ? '#fca5a5' : '#fbbf24';
     sbCtx.font = 'bold 28px sans-serif';
+    const modeLabel =
+      lines.mode === 'shadow_hunt'
+        ? 'SHADOW HUNT'
+        : lines.mode === 'comp_tag'
+          ? 'COMP TAG'
+          : 'TAG';
     sbCtx.fillText(
-      `STARBRAKER VR · ROOM ${lines.roomCode} · ${isHorror ? 'SHADOW HUNT' : 'TAG (JAPAN)'}`,
+      `STARBRAKER VR · ROOM ${lines.roomCode} · ${modeLabel}`,
       28,
       48,
     );
@@ -2021,9 +2097,9 @@ export function buildCanopyWorld(
     mode: 'tag',
     vrUsername: 'QuestStar',
     roomCode: 'SAKURA',
-    statusLine: 'STARS ONLINE 1/10 · IN GAME 1 · 2:00',
+    statusLine: 'STARS ONLINE 1/10 · IN GAME 1 · 2:30',
     metaLine: 'SURVIVORS 9/10 · AI Fill Max 10',
-    hintLine: 'Left Menu (Y) = Menu · Right A = Flashlight · Left X = Spawn',
+    hintLine: 'Press START MENU button in Hub · Right A = Flashlight · Left X = Spawn',
     playersList: [{ name: 'QuestStar', isLava: false, isSelf: true }],
   });
 
@@ -2045,13 +2121,9 @@ export function buildCanopyWorld(
     }
     pPos.needsUpdate = true;
 
-    // Animate hidden collectibles & interactive buttons
+    // Animate hidden Beta Shirt mannequin & interactive buttons
     shirtMannequin.root.rotation.y = Math.PI + Math.sin(time * 0.9) * 0.35;
     shirtMannequin.root.position.y = shirtBtnBaseY + 1.02 + Math.sin(time * 2.0) * 0.05;
-    miniAdminShowcase.rotation.y = time * 1.25;
-    miniAdminShowcase.position.y = hubDeckY + 1.72 + Math.sin(time * 2.4 + 1.0) * 0.06;
-    miniBetaBadgeShowcase.rotation.y = -time * 1.25;
-    miniBetaBadgeShowcase.position.y = hubDeckY + 1.72 + Math.sin(time * 2.4 + 2.2) * 0.06;
 
     for (const btn of buttons) {
       btn.cooldown = Math.max(0, btn.cooldown - dt);
@@ -2300,6 +2372,8 @@ export function buildCanopyWorld(
     getBoundsRadius,
     isInHidingRoom,
     buttons,
+    menuAnchors: { sakura: menuAnchorSakura, hall: menuAnchorHall },
+    houseBoardAnchors: { sakura: houseBoardAnchorSakura, hall: houseBoardAnchorHall },
     mirrorMesh,
     mirrorPlanePos,
     mirrorNormal,

@@ -41,6 +41,7 @@ export class VoiceChatManager {
   private remoteFreqBuf = new Uint8Array(new ArrayBuffer(64));
 
   private peers = new Map<string, PeerEntry>();
+  private mutedPeers = new Set<string>();
   private selfId: string | null = null;
   private sendSignal: (targetId: string, signal: VoiceSignalPayload) => void;
   private onVoiceStateChange: (micEnabled: boolean, speaking: boolean, loudness: number) => void;
@@ -69,7 +70,7 @@ export class VoiceChatManager {
       if (!AudioCtx) return;
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.speakerMuted ? 0 : 1.0;
+      this.masterGain.gain.value = this.speakerMuted ? 0 : 0.85;
       this.masterGain.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
@@ -80,8 +81,24 @@ export class VoiceChatManager {
   public setSpeakerMuted(muted: boolean) {
     this.speakerMuted = muted;
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(muted ? 0 : 1.0, this.ctx.currentTime, 0.04);
+      this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.85, this.ctx.currentTime, 0.04);
     }
+  }
+
+  public setPeerMuted(peerId: string, muted: boolean) {
+    if (muted) {
+      this.mutedPeers.add(peerId);
+    } else {
+      this.mutedPeers.delete(peerId);
+    }
+    const entry = this.peers.get(peerId);
+    if (entry?.gainNode && this.ctx) {
+      entry.gainNode.gain.setTargetAtTime(muted ? 0 : 0.55, this.ctx.currentTime, 0.04);
+    }
+  }
+
+  public isPeerMuted(peerId: string): boolean {
+    return this.mutedPeers.has(peerId);
   }
 
   public setSelfId(selfId: string | null) {
@@ -328,14 +345,14 @@ export class VoiceChatManager {
       analyser.fftSize = 128;
 
       const panner = this.ctx.createPanner();
-      panner.panningModel = 'HRTF';
+      panner.panningModel = 'equalpower';
       panner.distanceModel = 'inverse';
-      panner.refDistance = 4.0;
+      panner.refDistance = 6.5;
       panner.maxDistance = 75.0;
-      panner.rolloffFactor = 1.15;
+      panner.rolloffFactor = 0.72;
 
       const gain = this.ctx.createGain();
-      gain.gain.value = 1.25;
+      gain.gain.value = this.mutedPeers.has(entry.peerId) ? 0 : 0.55;
 
       source.connect(analyser);
       analyser.connect(panner);
@@ -448,9 +465,23 @@ export class VoiceChatManager {
       const pos = getRemotePos(entry.peerId);
       if (pos && entry.panner && this.ctx) {
         const t = this.ctx.currentTime;
-        entry.panner.positionX.setValueAtTime(pos.x, t);
-        entry.panner.positionY.setValueAtTime(pos.y + 0.45, t);
-        entry.panner.positionZ.setValueAtTime(pos.z, t);
+        const dx = pos.x - listenerPos.x;
+        const dy = pos.y + 0.45 - listenerPos.y;
+        const dz = pos.z - listenerPos.z;
+        const dist = Math.hypot(dx, dy, dz);
+        const minSep = 1.8;
+        let sx = pos.x;
+        let sy = pos.y + 0.45;
+        let sz = pos.z;
+        if (dist > 0.001 && dist < minSep) {
+          const s = minSep / dist;
+          sx = listenerPos.x + dx * s;
+          sy = listenerPos.y + dy * s;
+          sz = listenerPos.z + dz * s;
+        }
+        entry.panner.positionX.setValueAtTime(sx, t);
+        entry.panner.positionY.setValueAtTime(sy, t);
+        entry.panner.positionZ.setValueAtTime(sz, t);
       }
 
       if (entry.analyser) {

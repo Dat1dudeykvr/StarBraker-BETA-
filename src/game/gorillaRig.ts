@@ -16,6 +16,7 @@ export interface GorillaRig {
   shirtGroup: THREE.Group;
   badgeMesh: THREE.Mesh;
   betaBadgeMesh: THREE.Mesh;
+  adminStickGroup: THREE.Group;
   leftShoulderPivot: THREE.Group;
   leftElbowPivot: THREE.Group;
   leftHandMesh: THREE.Mesh;
@@ -322,10 +323,10 @@ export function createGorillaRig(
     roughness: 0.35,
     metalness: 0.3,
   });
-  const badgeMesh = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.082, 0.022), badgeMat);
-  // Placed cleanly on upper-left chest so it's visible on front AND when looking down!
-  badgeMesh.position.set(-0.17, 0.28, -0.285);
-  badgeMesh.rotation.set(-0.18, Math.PI - 0.14, 0);
+  const badgeMesh = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.078, 0.02), badgeMat);
+  // Placed cleanly on mid-chest so it never flashes in eyes during snap turns
+  badgeMesh.position.set(-0.165, 0.20, -0.268);
+  badgeMesh.rotation.set(-0.1, Math.PI - 0.14, 0);
   badgeMesh.visible = false;
   bodyPivot.add(badgeMesh);
 
@@ -338,9 +339,9 @@ export function createGorillaRig(
     roughness: 0.35,
     metalness: 0.25,
   });
-  const betaBadgeMesh = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.088, 0.022), betaBadgeMat);
-  betaBadgeMesh.position.set(0.17, 0.28, -0.285);
-  betaBadgeMesh.rotation.set(-0.18, Math.PI + 0.14, 0);
+  const betaBadgeMesh = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.082, 0.02), betaBadgeMat);
+  betaBadgeMesh.position.set(0.165, 0.20, -0.268);
+  betaBadgeMesh.rotation.set(-0.1, Math.PI + 0.14, 0);
   betaBadgeMesh.visible = false;
   bodyPivot.add(betaBadgeMesh);
 
@@ -467,6 +468,45 @@ export function createGorillaRig(
   const leftArm = buildArm(-1);
   const rightArm = buildArm(1);
 
+  // Admin Moderation Stick mounted in Right Hand (visible when AdMiN badge is equipped!)
+  const adminStickGroup = new THREE.Group();
+  adminStickGroup.position.set(0, -0.66, -0.09);
+  adminStickGroup.visible = false;
+  rightArm.elbowPivot.add(adminStickGroup);
+
+  const stickShaftMat = new THREE.MeshStandardMaterial({
+    color: 0x111827,
+    roughness: 0.3,
+    metalness: 0.72,
+    flatShading: true,
+  });
+  const stickAccentMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    emissive: 0xe2e8f0,
+    emissiveIntensity: 0.55,
+    roughness: 0.25,
+  });
+  const stickCoreMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: 0x38bdf8,
+    emissiveIntensity: 1.5,
+    roughness: 0.15,
+  });
+
+  const stickShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.68, 8), stickShaftMat);
+  stickShaft.rotation.x = Math.PI * 0.42;
+  stickShaft.position.set(0, -0.04, -0.26);
+  adminStickGroup.add(stickShaft);
+
+  const stickRing = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.05, 8), stickAccentMat);
+  stickRing.rotation.x = Math.PI * 0.42;
+  stickRing.position.set(0, -0.10, -0.49);
+  adminStickGroup.add(stickRing);
+
+  const stickOrb = new THREE.Mesh(new THREE.OctahedronGeometry(0.046, 0), stickCoreMat);
+  stickOrb.position.set(0, -0.13, -0.60);
+  adminStickGroup.add(stickOrb);
+
   let lavaLight: THREE.PointLight | null = null;
   if (options.withPointLight) {
     lavaLight = new THREE.PointLight(0xff6a1a, 0, 8, 2);
@@ -488,15 +528,15 @@ export function createGorillaRig(
       roughness: 0.35,
       metalness: 0.72,
     });
-    const watchBody = new THREE.Mesh(new THREE.BoxGeometry(0.122, 0.078, 0.03), bezelMat);
-    watchBody.position.set(0, -0.49, 0.078);
-    watchBody.rotation.x = -0.38;
-    watchBody.rotation.y = Math.PI;
+    const watchBody = new THREE.Mesh(new THREE.BoxGeometry(0.126, 0.082, 0.03), bezelMat);
+    // Face screen cleanly OUTWARD (+Z_elbow) tilted up toward eyes and right-side up!
+    watchBody.position.set(0, -0.49, 0.084);
+    watchBody.rotation.set(0.26, 0, Math.PI);
     leftArm.elbowPivot.add(watchBody);
 
     const screenMat = new THREE.MeshBasicMaterial({ map: watchTex });
-    const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.106, 0.062), screenMat);
-    screen.position.set(0, 0, 0.016);
+    const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.11, 0.066), screenMat);
+    screen.position.set(0, 0, 0.017);
     watchBody.add(screen);
 
     wristWatch = { canvas: watchCanvas, ctx: watchCtx, texture: watchTex };
@@ -579,6 +619,7 @@ export function createGorillaRig(
     shirtGroup,
     badgeMesh,
     betaBadgeMesh,
+    adminStickGroup,
     leftShoulderPivot: leftArm.shoulderPivot,
     leftElbowPivot: leftArm.elbowPivot,
     leftHandMesh: leftArm.handMesh,
@@ -647,6 +688,7 @@ export function setGorillaCosmetics(
   rig.shirtGroup.visible = shirt === 'beta_tester';
   rig.badgeMesh.visible = badge === 'admin';
   rig.betaBadgeMesh.visible = Boolean(betaBadge);
+  rig.adminStickGroup.visible = badge === 'admin';
 }
 
 export function updateWristWatch(
@@ -667,10 +709,11 @@ export function updateWristWatch(
 ) {
   if (!rig.wristWatch) return;
   const { ctx, texture } = rig.wristWatch;
-  const isTag = mode === 'tag';
+  const isTagLike = mode === 'tag' || mode === 'comp_tag';
+  const isComp = mode === 'comp_tag';
 
-  // Winner Popup across the wrist watch when someone lives through the 2:00 Tag timer!
-  if (isTag && opts?.showWinnerPopup && opts.winnerNames && opts.winnerNames.length > 0) {
+  // Winner Popup across the wrist watch when someone lives through the timer!
+  if (opts?.showWinnerPopup && opts.winnerNames && opts.winnerNames.length > 0) {
     ctx.fillStyle = '#062014';
     ctx.fillRect(0, 0, 256, 144);
 
@@ -690,9 +733,9 @@ export function updateWristWatch(
     const names = opts.winnerNames;
     ctx.fillStyle = '#ffffff';
     if (names.length <= 2) {
-      ctx.font = 'bold 21px sans-serif';
+      ctx.font = 'bold 20px sans-serif';
       names.forEach((n, idx) => {
-        ctx.fillText(n.slice(0, 14), 128, 82 + idx * 30);
+        ctx.fillText(n.slice(0, 16), 128, 82 + idx * 30);
       });
     } else {
       ctx.font = 'bold 16px sans-serif';
@@ -713,61 +756,52 @@ export function updateWristWatch(
   ctx.fillStyle = tooLoud ? '#3b0909' : isLava ? '#2c1108' : '#0c1512';
   ctx.fillRect(0, 0, 256, 144);
 
-  ctx.strokeStyle = tooLoud ? '#ef4444' : isLava ? '#ff6a1a' : isTag ? '#10b981' : '#f59e0b';
+  ctx.strokeStyle = tooLoud
+    ? '#ef4444'
+    : isLava
+      ? '#ff6a1a'
+      : isComp
+        ? '#f59e0b'
+        : isTagLike
+          ? '#10b981'
+          : '#dc2626';
   ctx.lineWidth = 4;
   ctx.strokeRect(4, 4, 248, 136);
 
-  if (isTag) {
-    // Top-left: Countdown Timer | Top-right: How many people are left
-    const sec = Math.max(0, Math.floor(opts?.timeLeftSec ?? 120));
-    const tStr = `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
-    const leftCount = opts?.survivorsLeft ?? 0;
+  // Top-left: Live Countdown Timer (2:30 Tag / Comp Tag, 3:00 Shadow Hunt) | Top-right: People Left
+  const defaultSec = isTagLike ? 150 : 180;
+  const sec = Math.max(0, Math.floor(opts?.timeLeftSec ?? defaultSec));
+  const tStr = `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
+  const leftCount = opts?.survivorsLeft ?? 0;
 
-    ctx.fillStyle = sec <= 15 ? '#fca5a5' : '#fbbf24';
-    ctx.font = 'bold 24px monospace';
-    ctx.textAlign = 'left';
-    ctx.fillText(tStr, 14, 31);
+  ctx.fillStyle = sec <= 15 ? '#fca5a5' : '#fbbf24';
+  ctx.font = 'bold 24px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(tStr, 14, 31);
 
-    ctx.fillStyle = leftCount <= 2 ? '#fb923c' : '#6ee7b7';
-    ctx.font = 'bold 18px monospace';
-    ctx.textAlign = 'right';
-    ctx.fillText(`${leftCount} LEFT`, 242, 29);
+  ctx.fillStyle = leftCount <= 2 ? '#fb923c' : '#6ee7b7';
+  ctx.font = 'bold 18px monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText(`${leftCount} LEFT`, 242, 29);
 
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#f5f5f4';
-    ctx.font = 'bold 25px monospace';
-    ctx.fillText(`${speed.toFixed(1)} m/s`, 14, 64);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#f5f5f4';
+  ctx.font = 'bold 25px monospace';
+  ctx.fillText(`${speed.toFixed(1)} m/s`, 14, 64);
 
-    ctx.fillStyle = isLava ? '#fb923c' : '#a7f3d0';
-    ctx.font = 'bold 14px sans-serif';
-    ctx.textAlign = 'right';
-    ctx.fillText(isLava ? 'LAVA' : 'TAG RUNNER', 242, 62);
+  ctx.fillStyle = isLava ? '#fb923c' : isComp ? '#fcd34d' : isTagLike ? '#a7f3d0' : '#fca5a5';
+  ctx.font = 'bold 14px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(
+    isTagLike ? (isLava ? 'LAVA' : isComp ? 'COMP TAG' : 'TAG') : isLava ? 'CAUGHT' : 'SHADOW HUNT',
+    242,
+    62,
+  );
 
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#a8a29e';
-    ctx.font = '16px monospace';
-    ctx.fillText(`ALT ${altitude.toFixed(1)} m`, 14, 88);
-  } else {
-    // Shadow Hunt: No timer! Show Loudness / Voice state prominently
-    ctx.fillStyle = tooLoud ? '#fca5a5' : isLava ? '#fb923c' : '#ef4444';
-    ctx.font = 'bold 17px sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText(isLava ? 'CAUGHT' : 'SHADOW HUNT', 14, 28);
-
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = 'bold 14px monospace';
-    ctx.textAlign = 'right';
-    ctx.fillText('NO TIMER', 242, 27);
-
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#f5f5f4';
-    ctx.font = 'bold 27px monospace';
-    ctx.fillText(`${speed.toFixed(1)} m/s`, 14, 62);
-
-    ctx.fillStyle = '#a8a29e';
-    ctx.font = '17px monospace';
-    ctx.fillText(`ALT ${altitude.toFixed(1)} m`, 14, 86);
-  }
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#a8a29e';
+  ctx.font = '16px monospace';
+  ctx.fillText(`ALT ${altitude.toFixed(1)} m`, 14, 88);
 
   // Loudness / Noise Meter Bar
   const barX = 14;

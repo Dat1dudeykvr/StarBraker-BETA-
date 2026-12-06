@@ -59,6 +59,8 @@ export interface MultiplayerCallbacks {
   onAdminVerified: (isAdmin: boolean) => void;
   onBetaVerified: (isBetaUnlocked: boolean) => void;
   onVoiceSignal: (fromId: string, signal: VoiceSignalPayload) => void;
+  onKicked?: (data: { reason: string; banned: boolean }) => void;
+  onNotice?: (message: string) => void;
   onError: (message: string) => void;
 }
 
@@ -72,6 +74,7 @@ export class MultiplayerClient {
   public playerId: string | null = null;
   public roomId: string;
   public playerName: string;
+  public nameLocked = false;
   public colorHex: number;
   public adminToken: string | null = null;
   public betaToken: string | null = null;
@@ -121,6 +124,7 @@ export class MultiplayerClient {
           type: 'room:join',
           roomId: this.roomId,
           name: this.playerName,
+          nameLocked: this.nameLocked,
           colorHex: this.colorHex,
           adminToken: this.adminToken,
           betaToken: this.betaToken,
@@ -143,7 +147,14 @@ export class MultiplayerClient {
           case 'room:welcome': {
             this.playerId = String(msg.playerId);
             this.roomId = String(msg.roomId);
-            const rawMode = msg.mode === 'infection' ? 'tag' : (msg.mode as GameMode);
+            const rawMode =
+              msg.mode === 'infection'
+                ? 'tag'
+                : msg.mode === 'comp_tag'
+                  ? 'comp_tag'
+                  : msg.mode === 'shadow_hunt'
+                    ? 'shadow_hunt'
+                    : 'tag';
             this.callbacks.onWelcome({
               playerId: this.playerId,
               roomId: this.roomId,
@@ -152,7 +163,7 @@ export class MultiplayerClient {
                 typeof msg.totalOnlinePlayers === 'number' ? msg.totalOnlinePlayers : undefined,
               mode: rawMode,
               roundStatus: msg.roundStatus as 'active' | 'lava_win' | 'survivors_win',
-              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 0 : 120)),
+              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 180 : 150)),
               roundWinners: Array.isArray(msg.roundWinners)
                 ? msg.roundWinners.map((w) => String(w))
                 : [],
@@ -165,14 +176,21 @@ export class MultiplayerClient {
             break;
           }
           case 'room:state': {
-            const rawMode = msg.mode === 'infection' ? 'tag' : (msg.mode as GameMode);
+            const rawMode =
+              msg.mode === 'infection'
+                ? 'tag'
+                : msg.mode === 'comp_tag'
+                  ? 'comp_tag'
+                  : msg.mode === 'shadow_hunt'
+                    ? 'shadow_hunt'
+                    : 'tag';
             this.callbacks.onRoomState({
               mode: rawMode,
               maxPlayers: typeof msg.maxPlayers === 'number' ? msg.maxPlayers : 10,
               totalOnlinePlayers:
                 typeof msg.totalOnlinePlayers === 'number' ? msg.totalOnlinePlayers : undefined,
               roundStatus: msg.roundStatus as 'active' | 'lava_win' | 'survivors_win',
-              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 0 : 120)),
+              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 180 : 150)),
               roundWinners: Array.isArray(msg.roundWinners)
                 ? msg.roundWinners.map((w) => String(w))
                 : [],
@@ -206,24 +224,38 @@ export class MultiplayerClient {
             break;
           }
           case 'room:mode': {
-            const rawMode = msg.mode === 'infection' ? 'tag' : (msg.mode as GameMode);
+            const rawMode =
+              msg.mode === 'infection'
+                ? 'tag'
+                : msg.mode === 'comp_tag'
+                  ? 'comp_tag'
+                  : msg.mode === 'shadow_hunt'
+                    ? 'shadow_hunt'
+                    : 'tag';
             this.callbacks.onRoomMode({
               mode: rawMode,
               totalOnlinePlayers:
                 typeof msg.totalOnlinePlayers === 'number' ? msg.totalOnlinePlayers : undefined,
               roundStatus: msg.roundStatus as 'active' | 'lava_win' | 'survivors_win',
-              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 0 : 120)),
+              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 180 : 150)),
               bots: Array.isArray(msg.bots) ? (msg.bots as BotSnapshot[]) : undefined,
               monster: msg.monster as MonsterSnapshot | undefined,
             });
             break;
           }
           case 'room:round_reset': {
-            const rawMode = msg.mode === 'infection' ? 'tag' : (msg.mode as GameMode);
+            const rawMode =
+              msg.mode === 'infection'
+                ? 'tag'
+                : msg.mode === 'comp_tag'
+                  ? 'comp_tag'
+                  : msg.mode === 'shadow_hunt'
+                    ? 'shadow_hunt'
+                    : 'tag';
             this.callbacks.onRoundReset({
               mode: rawMode,
               roundStatus: msg.roundStatus as 'active' | 'lava_win' | 'survivors_win',
-              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 0 : 120)),
+              roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 180 : 150)),
             });
             break;
           }
@@ -238,6 +270,19 @@ export class MultiplayerClient {
           case 'voice:signal': {
             if (typeof msg.fromId === 'string' && msg.signal && typeof msg.signal === 'object') {
               this.callbacks.onVoiceSignal(msg.fromId, msg.signal as VoiceSignalPayload);
+            }
+            break;
+          }
+          case 'player:kicked': {
+            this.callbacks.onKicked?.({
+              reason: String(msg.reason ?? 'Removed from room'),
+              banned: Boolean(msg.banned),
+            });
+            break;
+          }
+          case 'room:notice': {
+            if (typeof msg.message === 'string') {
+              this.callbacks.onNotice?.(msg.message);
             }
             break;
           }
@@ -284,13 +329,14 @@ export class MultiplayerClient {
     const cleanRoom = roomId.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || 'SAKURA';
     this.roomId = cleanRoom;
     if (name !== undefined) {
-      const cleanName = name.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 14) || 'Star';
+      const cleanName = name.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 20) || 'Star';
       this.playerName = cleanName;
     }
     this.send({
       type: 'room:join',
       roomId: this.roomId,
       name: this.playerName,
+      nameLocked: this.nameLocked,
       colorHex: this.colorHex,
       adminToken: this.adminToken,
       betaToken: this.betaToken,
@@ -300,14 +346,18 @@ export class MultiplayerClient {
     });
   }
 
-  public updateMeta(name: string, colorHex: number) {
-    const cleanName = name.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 14) || 'Star';
+  public updateMeta(name: string, colorHex: number, locked?: boolean) {
+    const cleanName = name.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 20) || 'Star';
     this.playerName = cleanName;
     this.colorHex = colorHex;
+    if (typeof locked === 'boolean') {
+      this.nameLocked = locked;
+    }
     this.send({
       type: 'player:meta',
       name: this.playerName,
       colorHex: this.colorHex,
+      lockName: Boolean(locked),
     });
   }
 
@@ -326,6 +376,14 @@ export class MultiplayerClient {
     this.badge = badge;
     this.betaBadge = betaBadge;
     this.send({ type: 'player:cosmetics', shirt, badge, betaBadge });
+  }
+
+  public reportPlayer(targetId: string, reason = 'Misconduct') {
+    this.send({ type: 'player:report', targetId, reason });
+  }
+
+  public adminAction(targetId: string, action: 'kick' | 'ban') {
+    this.send({ type: 'admin:action', targetId, action });
   }
 
   public setRoomMode(mode: GameMode) {

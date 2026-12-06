@@ -1,22 +1,25 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Award,
   Check,
   Copy,
   Download,
+  Flag,
+  Flame,
   Ghost,
   Glasses,
   Image as ImageIcon,
   Lock,
   Mic,
   MicOff,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { GameMode, GORILLA_COLORS, HudSnapshot } from '../game/types';
+import { GameMode, hexToRgb10, HudSnapshot } from '../game/types';
 
 interface GameHudProps {
   hud: HudSnapshot;
@@ -25,11 +28,19 @@ interface GameHudProps {
   contextLost: boolean;
   onSelectMode: (mode: GameMode) => void;
   onSelectColor: (hex: number) => void;
+  onSetRgb10: (r: number, g: number, b: number) => void;
   onToggleMute: () => void;
   onToggleMic: () => void;
   onEnterVr: () => void;
   onJoinRoom: (roomId: string) => void;
   onChangeVrUsername: (name: string) => void;
+  onLockVrUsername: (name: string) => void;
+  onToggleShirt: () => void;
+  onToggleBetaBadge: () => void;
+  onToggleAdminBadge: () => void;
+  onTogglePeerMute: (peerId: string) => void;
+  onReportPlayer: (targetId: string, targetName: string) => void;
+  onAdminActionPlayer: (targetId: string, targetName: string, action: 'kick' | 'ban') => void;
   onToggleVrMenu?: () => void;
   onSubmitAdminPasscode: (passcode: string, isClaim: boolean) => Promise<{ ok: boolean; error?: string }>;
   onSubmitBetaCode: (code: string, isClaim: boolean) => Promise<{ ok: boolean; error?: string }>;
@@ -41,13 +52,20 @@ export const GameHud: React.FC<GameHudProps> = ({
   muted,
   contextLost,
   onSelectMode,
-  onSelectColor,
+  onSetRgb10,
   onToggleMute,
   onToggleMic,
   onToggleVrMenu,
   onEnterVr,
   onJoinRoom,
   onChangeVrUsername,
+  onLockVrUsername,
+  onToggleShirt,
+  onToggleBetaBadge,
+  onToggleAdminBadge,
+  onTogglePeerMute,
+  onReportPlayer,
+  onAdminActionPlayer,
   onSubmitAdminPasscode,
   onSubmitBetaCode,
 }) => {
@@ -63,6 +81,12 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [betaCode, setBetaCode] = useState('');
   const [betaError, setBetaError] = useState<string | null>(null);
   const [betaBusy, setBetaBusy] = useState(false);
+
+  const rgb10 = useMemo(() => hexToRgb10(selectedColorHex), [selectedColorHex]);
+  const colorCss = useMemo(
+    () => `#${(selectedColorHex & 0xffffff).toString(16).padStart(6, '0')}`,
+    [selectedColorHex],
+  );
 
   useEffect(() => {
     setRoomInput(hud.roomId);
@@ -121,6 +145,13 @@ export const GameHud: React.FC<GameHudProps> = ({
     return `${m}:${rem.toString().padStart(2, '0')}`;
   };
 
+  const modeTitle =
+    hud.mode === 'shadow_hunt'
+      ? 'VR · Shadow Hunt'
+      : hud.mode === 'comp_tag'
+        ? 'VR · Comp Tag'
+        : 'VR · Tag';
+
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between">
       {/* Top Bar */}
@@ -132,10 +163,14 @@ export const GameHud: React.FC<GameHudProps> = ({
             </h1>
             <span
               className={`text-xs whitespace-nowrap font-semibold ${
-                hud.mode === 'shadow_hunt' ? 'text-red-400' : 'text-amber-300'
+                hud.mode === 'shadow_hunt'
+                  ? 'text-red-400'
+                  : hud.mode === 'comp_tag'
+                    ? 'text-orange-300'
+                    : 'text-amber-300'
               }`}
             >
-              {hud.mode === 'shadow_hunt' ? 'VR · Shadow Hunt' : 'VR · Tag'}
+              {modeTitle}
             </span>
             {hud.badge === 'admin' && (
               <span className="border border-white bg-black px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-white">
@@ -155,15 +190,16 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
 
           <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-stone-300 font-mono-tabular">
-            <span>VR User: {hud.vrUsername}</span>
+            <span>
+              VR User: {hud.vrUsername}
+              {hud.vrUsernameLocked ? ' (Locked)' : ''}
+            </span>
             <span aria-hidden="true" className="text-stone-600">·</span>
             <span>
               {hud.survivorsCount}/{hud.totalGorillas} Left
             </span>
             <span aria-hidden="true" className="text-stone-600">·</span>
-            <span>
-              {hud.mode === 'shadow_hunt' ? 'No Timer' : formatTime(hud.roundTimeLeft)}
-            </span>
+            <span>{formatTime(hud.roundTimeLeft)}</span>
             <span aria-hidden="true" className="text-stone-600">·</span>
             <span className={hud.mpConnected ? 'text-emerald-400' : 'text-stone-400'}>
               Stars Online: {1 + hud.mpRemoteCount}/10 ({hud.roomId})
@@ -218,8 +254,8 @@ export const GameHud: React.FC<GameHudProps> = ({
           <button
             type="button"
             onClick={onToggleVrMenu}
-            title={hud.vrMenuOpen ? 'Close Menu' : 'Open In-Game Menu (Follows you)'}
-            aria-label={hud.vrMenuOpen ? 'Close Menu' : 'Open In-Game Menu'}
+            title={hud.vrMenuOpen ? 'Close Start Menu' : 'Open Start Menu at Spawn'}
+            aria-label={hud.vrMenuOpen ? 'Close Start Menu' : 'Open Start Menu'}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium cursor-pointer ${
               hud.vrMenuOpen
                 ? 'border-amber-400/80 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
@@ -255,8 +291,8 @@ export const GameHud: React.FC<GameHudProps> = ({
 
       {/* VR-Only Login & Setup Card */}
       {!contextLost && !hud.isVrActive && (
-        <div className="pointer-events-auto mx-auto my-auto w-full max-w-[476px] px-4">
-          <div className="rounded-2xl border border-white/15 bg-[#0e1511]/94 p-5 shadow-2xl">
+        <div className="pointer-events-auto mx-auto my-auto w-full max-w-[512px] px-4">
+          <div className="max-h-[82vh] overflow-y-auto rounded-2xl border border-white/15 bg-[#0e1511]/94 p-5 shadow-2xl">
             <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3.5">
               <div>
                 <h2 className="font-display text-xl font-bold text-stone-100">
@@ -264,7 +300,11 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </h2>
                 <p className="mt-0.5 text-xs text-stone-300">
                   Stars Online: {1 + hud.mpRemoteCount}/10 · Total On Game: {hud.totalOnlinePlayers} ·{' '}
-                  {hud.mode === 'shadow_hunt' ? 'Shadow Hunt' : 'Tag'}
+                  {hud.mode === 'shadow_hunt'
+                    ? 'Shadow Hunt'
+                    : hud.mode === 'comp_tag'
+                      ? 'Comp Tag'
+                      : 'Tag'}
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -327,7 +367,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-bold text-white">
                     {hud.isBetaUnlocked
-                      ? 'BETA TESTER Badge Unlocked! Toggle it anytime inside Start Hub.'
+                      ? 'BETA TESTER Badge Unlocked Forever! Equip/Remove in Cosmetics below or in VR Start Menu.'
                       : hud.betaClaimed
                         ? 'Enter BETA TESTER Badge Code'
                         : 'Set Secret BETA TESTER Badge Code (1st Time)'}
@@ -363,7 +403,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-bold text-white">
                     {hud.isAdmin
-                      ? 'AdMiN Unlocked! Press the B&W button inside Start Hub.'
+                      ? 'AdMiN & AdMiN Stick Unlocked Forever! Equip/Remove in Cosmetics below or in VR Start Menu.'
                       : hud.adminClaimed
                         ? 'Enter Owner Admin Passcode'
                         : 'Set Your Secret Owner Admin Passcode (1st Time)'}
@@ -431,36 +471,52 @@ export const GameHud: React.FC<GameHudProps> = ({
               </div>
             ) : (
               <div className="mt-4 space-y-3">
+                {/* Unique Locked-Once 20-Char Username */}
                 <div>
                   <div className="mb-1 flex items-center justify-between">
                     <label className="text-[11px] font-medium uppercase tracking-wider text-stone-400">
-                      Meta Quest Name (Saved on Headset)
+                      Unique Name (20 Max · Lock Once)
                     </label>
+                    {hud.vrUsernameLocked && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
+                        <Lock className="h-3 w-3" />
+                        Locked Forever
+                      </span>
+                    )}
                   </div>
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
-                      onChangeVrUsername(vrNameInput);
+                      if (!hud.vrUsernameLocked) onLockVrUsername(vrNameInput);
                     }}
+                    className="flex items-center gap-2"
                   >
                     <input
                       type="text"
-                      maxLength={14}
+                      maxLength={20}
+                      disabled={hud.vrUsernameLocked}
                       value={vrNameInput}
                       onChange={(e) => {
                         setVrNameInput(e.target.value);
                         onChangeVrUsername(e.target.value);
                       }}
-                      placeholder="Enter your Meta Quest name"
+                      placeholder="Type your name (max 20)"
                       aria-label="VR Username"
-                      className="w-full rounded-lg border border-white/15 bg-black/45 px-3 py-2 text-xs text-stone-100 focus:border-amber-400 focus:outline-none"
+                      className="w-full rounded-lg border border-white/15 bg-black/45 px-3 py-2 text-xs text-stone-100 focus:border-amber-400 focus:outline-none disabled:opacity-65 disabled:cursor-not-allowed"
                     />
+                    {!hud.vrUsernameLocked && (
+                      <button
+                        type="submit"
+                        className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-2 text-xs font-bold text-stone-950 hover:bg-amber-400 cursor-pointer shrink-0"
+                      >
+                        <Lock className="h-3.5 w-3.5" />
+                        <span>Lock</span>
+                      </button>
+                    )}
                   </form>
-                  <p className="mt-1 text-[10px] text-stone-400">
-                    Quest Browser keeps Meta account names private — type yours once and it saves here!
-                  </p>
                 </div>
 
+                {/* Multiplayer Room Code */}
                 <div>
                   <label className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-stone-400">
                     Multiplayer Room Code
@@ -491,65 +547,167 @@ export const GameHud: React.FC<GameHudProps> = ({
                   </form>
                 </div>
 
-                {/* Game Mode Switcher & Star Fur Color */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <div className="flex items-center gap-1.5" role="group" aria-label="Star fur color">
-                    {GORILLA_COLORS.map((c) => {
-                      const active = selectedColorHex === c.hex;
-                      return (
-                        <button
-                          key={c.id}
-                          type="button"
-                          onClick={() => onSelectColor(c.hex)}
-                          title={c.name}
-                          aria-label={c.name}
-                          className={`h-6 w-6 rounded-md border transition-transform cursor-pointer ${
-                            active
-                              ? 'scale-110 border-amber-400 ring-2 ring-amber-400/50'
-                              : 'border-white/20 hover:scale-105'
-                          }`}
-                          style={{ backgroundColor: c.css }}
-                        />
-                      );
-                    })}
+                {/* Star RGB Sliders (Red 1-10, Green 1-10, Blue 1-10) */}
+                <div className="rounded-xl border border-white/10 bg-black/35 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-stone-300">
+                      Star Color RGB (1–10)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono-tabular text-[11px] text-stone-400">
+                        R{rgb10.r} · G{rgb10.g} · B{rgb10.b}
+                      </span>
+                      <span
+                        className="h-5 w-7 rounded border border-white/40"
+                        style={{ backgroundColor: colorCss }}
+                      />
+                    </div>
                   </div>
+                  <div className="grid grid-cols-3 gap-2.5 text-[11px]">
+                    <label className="flex flex-col gap-1 text-red-300 font-semibold">
+                      <span>Red {rgb10.r}</span>
+                      <input
+                        type="range"
+                        min={1}
+                        max={10}
+                        value={rgb10.r}
+                        onChange={(e) => onSetRgb10(Number(e.target.value), rgb10.g, rgb10.b)}
+                        className="accent-red-500 cursor-pointer"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1 text-emerald-300 font-semibold">
+                      <span>Green {rgb10.g}</span>
+                      <input
+                        type="range"
+                        min={1}
+                        max={10}
+                        value={rgb10.g}
+                        onChange={(e) => onSetRgb10(rgb10.r, Number(e.target.value), rgb10.b)}
+                        className="accent-emerald-500 cursor-pointer"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1 text-sky-300 font-semibold">
+                      <span>Blue {rgb10.b}</span>
+                      <input
+                        type="range"
+                        min={1}
+                        max={10}
+                        value={rgb10.b}
+                        onChange={(e) => onSetRgb10(rgb10.r, rgb10.g, Number(e.target.value))}
+                        className="accent-sky-500 cursor-pointer"
+                      />
+                    </label>
+                  </div>
+                </div>
 
-                  <div className="flex items-center gap-1 rounded-lg bg-white/5 p-1" role="group" aria-label="Game mode">
+                {/* Game Mode Switcher (Tag, Comp Tag, Shadow Hunt) */}
+                <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-white/5 p-1" role="group" aria-label="Game mode">
+                  <button
+                    type="button"
+                    onClick={() => onSelectMode('tag')}
+                    className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      hud.mode === 'tag'
+                        ? 'bg-emerald-500 text-stone-950 font-semibold'
+                        : 'text-stone-300 hover:text-white'
+                    }`}
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    <span>Tag (2:30)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectMode('comp_tag')}
+                    className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      hud.mode === 'comp_tag'
+                        ? 'bg-amber-400 text-stone-950 font-semibold'
+                        : 'text-stone-300 hover:text-white'
+                    }`}
+                  >
+                    <Flame className="h-3 w-3" />
+                    <span>Comp Tag</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectMode('shadow_hunt')}
+                    className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      hud.mode === 'shadow_hunt'
+                        ? 'bg-red-600 text-white font-semibold'
+                        : 'text-stone-300 hover:text-white'
+                    }`}
+                  >
+                    <Ghost className="h-3 w-3" />
+                    <span>Shadow (3:00)</span>
+                  </button>
+                </div>
+
+                {/* Owned Cosmetics Inspector & Equip/Remove */}
+                <div className="rounded-xl border border-white/10 bg-black/35 p-2.5">
+                  <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-stone-400">
+                    Your Cosmetics (Equip / Remove)
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
                     <button
                       type="button"
-                      onClick={() => onSelectMode('tag')}
-                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                        hud.mode === 'tag'
-                          ? 'bg-emerald-500 text-stone-950 font-semibold'
-                          : 'text-stone-300 hover:text-white'
+                      onClick={onToggleShirt}
+                      className={`rounded-lg border px-2 py-1.5 text-[10px] font-semibold cursor-pointer ${
+                        hud.shirt === 'beta_tester'
+                          ? 'border-red-400 bg-red-700/80 text-white'
+                          : hud.shirtUnlocked
+                            ? 'border-white/20 bg-white/10 text-stone-200 hover:bg-white/20'
+                            : 'border-white/10 bg-black/40 text-stone-500'
                       }`}
                     >
-                      <Sparkles className="h-3 w-3" />
-                      <span>Tag</span>
+                      {hud.shirt === 'beta_tester'
+                        ? 'Beta Shirt: ON'
+                        : hud.shirtUnlocked
+                          ? 'Beta Shirt: OFF'
+                          : 'Behind Stump'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => onSelectMode('shadow_hunt')}
-                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                        hud.mode === 'shadow_hunt'
-                          ? 'bg-red-600 text-white font-semibold'
-                          : 'text-stone-300 hover:text-white'
+                      onClick={onToggleBetaBadge}
+                      className={`rounded-lg border px-2 py-1.5 text-[10px] font-semibold cursor-pointer ${
+                        hud.betaBadge
+                          ? 'border-red-400 bg-red-600 text-white'
+                          : hud.isBetaUnlocked
+                            ? 'border-white/20 bg-white/10 text-stone-200 hover:bg-white/20'
+                            : 'border-white/10 bg-black/40 text-stone-500'
                       }`}
                     >
-                      <Ghost className="h-3 w-3" />
-                      <span>Shadow Hunt</span>
+                      {hud.betaBadge
+                        ? 'Beta Badge: ON'
+                        : hud.isBetaUnlocked
+                          ? 'Beta Badge: OFF'
+                          : 'Code Required'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onToggleAdminBadge}
+                      className={`rounded-lg border px-2 py-1.5 text-[10px] font-semibold cursor-pointer ${
+                        hud.badge === 'admin'
+                          ? 'border-white bg-black text-white'
+                          : hud.isAdmin
+                            ? 'border-white/20 bg-white/10 text-stone-200 hover:bg-white/20'
+                            : 'border-white/10 bg-black/40 text-stone-500'
+                      }`}
+                    >
+                      {hud.badge === 'admin'
+                        ? 'AdMiN+Stick: ON'
+                        : hud.isAdmin
+                          ? 'AdMiN+Stick: OFF'
+                          : 'Owner Only'}
                     </button>
                   </div>
                 </div>
 
-                {/* Spatial Voice Chat Control + Loudness Bar */}
+                {/* Spatial Voice Chat Control */}
                 <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2.5">
                   <div className="text-xs text-stone-300">
-                    <span className="font-medium text-stone-100">3D Voice & Noise Meter</span>
+                    <span className="font-medium text-stone-100">Balanced 3D Voice</span>
                     <span className="text-stone-400">
                       {hud.mode === 'shadow_hunt'
-                        ? ' · Hide in dark rooms (Light OFF [A])'
-                        : ' · 3D Spatial Voice'}
+                        ? ' · Hide in dark rooms ([A] Light)'
+                        : ' · Gentle Spatial Pan'}
                     </span>
                   </div>
                   <button
@@ -577,34 +735,84 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </div>
                 {hud.voiceError && <p className="text-[11px] text-amber-300">{hud.voiceError}</p>}
 
-                {/* Roster inside Room */}
+                {/* Room Player Board (Mute / Report / Admin Kick & Ban) */}
                 {hud.mpRoster.length > 0 && (
-                  <div className="flex flex-wrap gap-2 border-t border-white/10 pt-2.5 text-[11px]">
-                    {hud.mpRoster.map((p) => (
-                      <span
-                        key={p.id}
-                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium ${
-                          p.speaking
-                            ? 'border-emerald-400/70 bg-emerald-950/60 text-emerald-200'
-                            : p.isLava
-                              ? 'border-orange-400/50 bg-orange-950/60 text-orange-200'
-                              : 'border-white/15 bg-white/5 text-stone-200'
-                        }`}
-                      >
-                        {p.micEnabled ? (
-                          <Mic className="h-3 w-3 text-emerald-300" />
-                        ) : (
-                          <MicOff className="h-3 w-3 text-stone-500" />
-                        )}
-                        <span>
-                          {p.badge === 'admin' ? '[AdMiN] ' : ''}
-                          {p.betaBadge ? '[BETA] ' : ''}
-                          {p.name}
-                          {p.isSelf ? ' (You)' : ''}
-                          {p.isLava ? ' · LAVA' : ''}
-                        </span>
-                      </span>
-                    ))}
+                  <div className="space-y-1.5 border-t border-white/10 pt-2.5 text-[11px]">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-stone-400">
+                      Room Player Board (Mute / Report)
+                    </div>
+                    <div className="max-h-28 space-y-1 overflow-y-auto pr-1">
+                      {hud.mpRoster.map((p) => (
+                        <div
+                          key={p.id}
+                          className={`flex items-center justify-between gap-2 rounded-md border px-2 py-1 ${
+                            p.speaking
+                              ? 'border-emerald-400/70 bg-emerald-950/60 text-emerald-200'
+                              : p.isLava
+                                ? 'border-orange-400/50 bg-orange-950/60 text-orange-200'
+                                : 'border-white/12 bg-white/5 text-stone-200'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 truncate">
+                            {p.micEnabled ? (
+                              <Mic className="h-3 w-3 shrink-0 text-emerald-300" />
+                            ) : (
+                              <MicOff className="h-3 w-3 shrink-0 text-stone-500" />
+                            )}
+                            <span className="truncate font-medium">
+                              {p.badge === 'admin' ? '[AdMiN] ' : ''}
+                              {p.betaBadge ? '[BETA] ' : ''}
+                              {p.name}
+                              {p.isSelf ? ' (You)' : ''}
+                              {p.isLava ? ' · LAVA' : ''}
+                            </span>
+                          </div>
+                          {!p.isSelf && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => onTogglePeerMute(p.id)}
+                                className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
+                                  p.mutedBySelf
+                                    ? 'border-emerald-400/60 bg-emerald-900/70 text-emerald-200'
+                                    : 'border-white/15 bg-black/50 text-stone-200 hover:bg-white/15'
+                                }`}
+                              >
+                                {p.mutedBySelf ? 'Unmute' : 'Mute'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onReportPlayer(p.id, p.name)}
+                                title={`Report ${p.name}`}
+                                className="inline-flex items-center gap-0.5 rounded border border-red-400/40 bg-red-950/70 px-1.5 py-0.5 text-[10px] font-semibold text-red-200 hover:bg-red-800/80 cursor-pointer"
+                              >
+                                <Flag className="h-2.5 w-2.5" />
+                                <span>Report</span>
+                              </button>
+                              {hud.isAdmin && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => onAdminActionPlayer(p.id, p.name, 'kick')}
+                                    className="rounded border border-amber-400/50 bg-amber-900/70 px-1.5 py-0.5 text-[10px] font-bold text-amber-100 hover:bg-amber-700 cursor-pointer"
+                                  >
+                                    Kick
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onAdminActionPlayer(p.id, p.name, 'ban')}
+                                    className="inline-flex items-center gap-0.5 rounded border border-white/50 bg-black px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-red-900 cursor-pointer"
+                                  >
+                                    <ShieldAlert className="h-2.5 w-2.5" />
+                                    <span>Ban</span>
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -623,13 +831,13 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <Glasses className="h-4 w-4" />
                   <span>
                     {hud.vrSupported
-                      ? `Enter VR (${hud.mode === 'shadow_hunt' ? 'Shadow Hunt' : 'Start Hub'})`
+                      ? `Enter VR (${hud.mode === 'shadow_hunt' ? 'Shadow Hunt' : hud.mode === 'comp_tag' ? 'Comp Tag' : 'Start Hub'})`
                       : 'Open in Meta Quest Browser to Play VR'}
                   </span>
                 </button>
 
                 <p className="text-center text-[11px] text-stone-400">
-                  Right [A] = Flashlight · Left [Y]/Stick = Menu · Left [X] = Spawn
+                  Right [A] = Light · Menu Button at Start = RGB &amp; Cosmetics · Start House = Player Board
                 </p>
               </div>
             )}
@@ -640,8 +848,14 @@ export const GameHud: React.FC<GameHudProps> = ({
       <div className="pb-4 text-center text-[11px] text-stone-400">
         {hud.isVrActive && (
           <span className="rounded-lg border border-white/10 bg-[#0e1511]/88 px-3 py-1.5 text-stone-200">
-            VR Active · Right A = Light ({hud.flashlightOn ? 'ON' : 'OFF'}) · Left Y = Menu · Speed {hud.speed.toFixed(1)} m/s
+            VR Active · Timer {formatTime(hud.roundTimeLeft)} · Right [A] = Light ({hud.flashlightOn ? 'ON' : 'OFF'}) · Speed {hud.speed.toFixed(1)} m/s
             {hud.mode === 'shadow_hunt' && (hud.tooLoud ? ' · TOO LOUD!' : ' · Stay Quiet')}
+            {hud.isAdmin && hud.badge === 'admin' && (
+              <>
+                {' · '}
+                AdMiN Stick [B]: {hud.adminStickMode.toUpperCase()} → {hud.adminStickTargetName ?? 'Aim at Star'}
+              </>
+            )}
           </span>
         )}
       </div>

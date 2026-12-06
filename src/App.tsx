@@ -22,13 +22,15 @@ const INITIAL_HUD: HudSnapshot = {
   playerIsLava: false,
   survivorsCount: 9,
   totalGorillas: 10,
-  roundTimeLeft: 120,
+  roundTimeLeft: 150,
   roundStatus: 'active',
   roundWinners: [],
   tagsCount: 0,
   lastEventText: null,
   roomId: 'SAKURA',
   vrUsername: 'QuestStar',
+  vrUsernameLocked: false,
+  playerColorHex: GORILLA_COLORS[0].hex,
   mpConnected: false,
   mpRemoteCount: 0,
   totalOnlinePlayers: 1,
@@ -41,8 +43,11 @@ const INITIAL_HUD: HudSnapshot = {
   flashlightOn: false,
   horrorMonsterAlert: false,
   shirt: null,
+  shirtUnlocked: false,
   badge: null,
   betaBadge: false,
+  adminStickMode: 'kick',
+  adminStickTargetName: null,
   isAdmin: false,
   adminClaimed: false,
   isBetaUnlocked: false,
@@ -56,8 +61,11 @@ export default function App() {
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [selectedColorHex, setSelectedColorHex] = useState<number>(() => {
     try {
-      const saved = Number(window.localStorage.getItem('starbraker_color_hex'));
-      if (GORILLA_COLORS.some((c) => c.hex === saved)) return saved;
+      const raw = window.localStorage.getItem('starbraker_color_hex');
+      if (raw !== null) {
+        const saved = Number(raw);
+        if (Number.isFinite(saved) && saved >= 0 && saved <= 0xffffff) return Math.floor(saved);
+      }
     } catch {
       // ignore
     }
@@ -72,7 +80,10 @@ export default function App() {
 
     const engine = new CanopyGameEngine(
       container,
-      (snap) => setHud(snap),
+      (snap) => {
+        setHud(snap);
+        setSelectedColorHex(snap.playerColorHex);
+      },
       (lost) => setContextLost(lost),
     );
     engineRef.current = engine;
@@ -90,6 +101,10 @@ export default function App() {
   const handleSelectColor = useCallback((hex: number) => {
     setSelectedColorHex(hex);
     engineRef.current?.setPlayerColor(hex);
+  }, []);
+
+  const handleSetRgb10 = useCallback((r: number, g: number, b: number) => {
+    engineRef.current?.setPlayerRgb10(r, g, b);
   }, []);
 
   const handleToggleMute = useCallback(() => {
@@ -117,8 +132,39 @@ export default function App() {
   }, []);
 
   const handleChangeVrUsername = useCallback((name: string) => {
-    engineRef.current?.setVrUsername(name);
+    engineRef.current?.setVrUsername(name, false);
   }, []);
+
+  const handleLockVrUsername = useCallback((name: string) => {
+    engineRef.current?.setVrUsername(name, true);
+  }, []);
+
+  const handleToggleShirt = useCallback(() => {
+    engineRef.current?.toggleShirtCosmetic();
+  }, []);
+
+  const handleToggleBetaBadge = useCallback(() => {
+    engineRef.current?.toggleBetaBadgeCosmetic();
+  }, []);
+
+  const handleToggleAdminBadge = useCallback(() => {
+    engineRef.current?.toggleAdminBadgeCosmetic();
+  }, []);
+
+  const handleTogglePeerMute = useCallback((peerId: string) => {
+    engineRef.current?.togglePeerMute(peerId);
+  }, []);
+
+  const handleReportPlayer = useCallback((targetId: string, targetName: string) => {
+    engineRef.current?.reportPlayer(targetId, targetName);
+  }, []);
+
+  const handleAdminActionPlayer = useCallback(
+    (targetId: string, targetName: string, action: 'kick' | 'ban') => {
+      engineRef.current?.adminActionPlayer(targetId, targetName, action);
+    },
+    [],
+  );
 
   const handleSubmitAdminPasscode = useCallback(
     async (passcode: string, isClaim: boolean) => {
@@ -151,12 +197,20 @@ export default function App() {
         contextLost={contextLost}
         onSelectMode={handleSelectMode}
         onSelectColor={handleSelectColor}
+        onSetRgb10={handleSetRgb10}
         onToggleMute={handleToggleMute}
         onToggleMic={handleToggleMic}
         onToggleVrMenu={handleToggleVrMenu}
         onEnterVr={handleEnterVr}
         onJoinRoom={handleJoinRoom}
         onChangeVrUsername={handleChangeVrUsername}
+        onLockVrUsername={handleLockVrUsername}
+        onToggleShirt={handleToggleShirt}
+        onToggleBetaBadge={handleToggleBetaBadge}
+        onToggleAdminBadge={handleToggleAdminBadge}
+        onTogglePeerMute={handleTogglePeerMute}
+        onReportPlayer={handleReportPlayer}
+        onAdminActionPlayer={handleAdminActionPlayer}
         onSubmitAdminPasscode={handleSubmitAdminPasscode}
         onSubmitBetaCode={handleSubmitBetaCode}
       />

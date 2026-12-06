@@ -64,6 +64,31 @@ export class RemotePlayerManager {
     return this.avatars.get(id)?.currentPos ?? null;
   }
 
+  public raycastTarget(
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    maxDist = 28,
+  ): { id: string; name: string; dist: number } | null {
+    let best: { id: string; name: string; dist: number } | null = null;
+    let bestProj = maxDist;
+    const hitRadiusSq = 0.72 * 0.72;
+    for (const avatar of this.avatars.values()) {
+      const dx = avatar.currentPos.x - origin.x;
+      const dy = avatar.currentPos.y + 0.25 - origin.y;
+      const dz = avatar.currentPos.z - origin.z;
+      const proj = dx * dir.x + dy * dir.y + dz * dir.z;
+      if (proj < 0.4 || proj > bestProj) continue;
+      const px = origin.x + dir.x * proj - avatar.currentPos.x;
+      const py = origin.y + dir.y * proj - (avatar.currentPos.y + 0.25);
+      const pz = origin.z + dir.z * proj - avatar.currentPos.z;
+      if (px * px + py * py + pz * pz <= hitRadiusSq) {
+        bestProj = proj;
+        best = { id: avatar.id, name: avatar.name, dist: proj };
+      }
+    }
+    return best;
+  }
+
   public setLocalSpeaking(speakingMap: Map<string, boolean>) {
     for (const avatar of this.avatars.values()) {
       const next = Boolean(speakingMap.get(avatar.id));
@@ -284,7 +309,7 @@ export class RemotePlayerManager {
   }
 
   public update(dt: number) {
-    const alpha = 1 - Math.exp(-16 * Math.min(dt, 0.05));
+    const alpha = 1 - Math.exp(-22 * Math.min(dt, 0.05));
     for (const avatar of this.avatars.values()) {
       avatar.currentPos.lerp(avatar.targetPos, alpha);
 

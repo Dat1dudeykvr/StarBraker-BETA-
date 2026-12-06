@@ -5,7 +5,7 @@ import path from 'node:path';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 
-type GameMode = 'tag' | 'shadow_hunt';
+type GameMode = 'tag' | 'comp_tag' | 'shadow_hunt';
 type RoundStatus = 'active' | 'lava_win' | 'survivors_win';
 type StarShirt = 'beta_tester' | null;
 type StarBadge = 'admin' | null;
@@ -19,6 +19,7 @@ interface Vec3 {
 interface ServerPlayer {
   id: string;
   name: string;
+  nameLocked: boolean;
   colorHex: number;
   pos: Vec3;
   yaw: number;
@@ -57,6 +58,8 @@ interface ServerBot {
   perchIndex: number;
   hopTimer: number;
   tagCooldownUntil: number;
+  lastProgressPos: Vec3;
+  stuckTicks: number;
 }
 
 interface ServerMonster {
@@ -68,6 +71,8 @@ interface ServerMonster {
   alertTimerMs: number;
   attackCooldownUntil: number;
   patrolNode: number;
+  lastProgressPos: Vec3;
+  stuckTicks: number;
 }
 
 interface AiMemory {
@@ -88,6 +93,8 @@ interface GameRoom {
   bots: ServerBot[];
   monster: ServerMonster;
   aiMemory: AiMemory;
+  reports: Map<string, Set<string>>;
+  bannedNames: Set<string>;
 }
 
 interface StoredAdminHash {
@@ -96,19 +103,25 @@ interface StoredAdminHash {
 }
 
 const PORT = Number(process.env.PORT || 3000);
-const ROUND_DURATION_MS = 150_000; // 2:30 for Tag
-const SHADOW_HUNT_ROUND_DURATION_MS = 150_000; // 2:30 for Shadow Hunt
+const ROUND_DURATION_MS = 150_000; // 2:30 for Tag & Comp Tag
+const SHADOW_HUNT_ROUND_DURATION_MS = 180_000; // 3:00 for Shadow Hunt
 const ROUND_RESET_DELAY_MS = 5_000;
 const TICK_MS = 50; // 20 Hz server tick
 const MAX_TAG_PLAYERS = 10;
 const MAX_SHADOW_HUNT_PLAYERS = 10;
 const TARGET_TAG_TOTAL = 10; // 1 human + 9 AI = 10 max -> each joining human replaces 1 AI until 10 humans!
+const MAX_NAME_LEN = 20;
+const RESERVED_DEV_NAMES = new Set(['dat1dudeykvr', 'lake', 'indigo']);
 const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const ADMIN_HASH_FILE = path.resolve('.starbraker-admin.json');
 const BETA_HASH_FILE = path.resolve('.starbraker-beta.json');
 
+function getRoundDurationMs(mode: GameMode): number {
+  return mode === 'shadow_hunt' ? SHADOW_HUNT_ROUND_DURATION_MS : ROUND_DURATION_MS;
+}
+
 function getMaxPlayersForRoom(room: GameRoom): number {
-  return room.mode === 'tag' ? MAX_TAG_PLAYERS : MAX_SHADOW_HUNT_PLAYERS;
+  return room.mode === 'shadow_hunt' ? MAX_SHADOW_HUNT_PLAYERS : MAX_TAG_PLAYERS;
 }
 
 function getTotalPlayersOnline(): number {
@@ -184,9 +197,35 @@ function linkGraphNodes(a: number, b: number) {
   }
   for (const room of HIDING_ROOMS) {
     const roomIdx = addGraphNode(room.cx, room.cz);
+    // Add corner/quadrant bypass nodes inside each hiding room so Stalker smoothly skirts central partitions!
+    const qNW = addGraphNode(room.cx - 8.2, room.cz - 6.0);
+    const qNE = addGraphNode(room.cx + 8.2, room.cz - 6.0);
+    const qSW = addGraphNode(room.cx - 8.2, room.cz + 6.0);
+    const qSE = addGraphNode(room.cx + 8.2, room.cz + 6.0);
+    linkGraphNodes(qNW, qNE);
+    linkGraphNodes(qSW, qSE);
+    linkGraphNodes(qNW, qSW);
+    linkGraphNodes(qNE, qSE);
+    linkGraphNodes(roomIdx, qNW);
+    linkGraphNodes(roomIdx, qSW);
+
     for (const d of room.doors) {
       const doorIdx = addGraphNode(d.x, d.z);
       linkGraphNodes(roomIdx, doorIdx);
+      if (d.x < room.cx) {
+        linkGraphNodes(doorIdx, qNW);
+        linkGraphNodes(doorIdx, qSW);
+      } else if (d.x > room.cx) {
+        linkGraphNodes(doorIdx, qNE);
+        linkGraphNodes(doorIdx, qSE);
+      }
+      if (d.z < room.cz) {
+        linkGraphNodes(doorIdx, qNW);
+        linkGraphNodes(doorIdx, qNE);
+      } else if (d.z > room.cz) {
+        linkGraphNodes(doorIdx, qSW);
+        linkGraphNodes(doorIdx, qSE);
+      }
       // Link doorway node to its enclosing corridor endpoints on the same axis
       for (let i = 0; i < 20; i++) {
         const g = HALLWAY_NODES[i];
@@ -331,11 +370,13 @@ const SHADOW_WALL_AABBS: ShadowAabb[] = (() => {
         pushRect(cx, cz + hd - wallT * 0.5, blockW, wallT);
       }
 
-      // Interior room lockers, crates & support pillars
+      // Interior room lockers, crates, partitions & support pillars
       pushRect(cx - 6.5, cz - 10.2, 4.8, 1.4);
       pushRect(cx + 6.5, cz + 10.2, 4.8, 1.4);
       pushRect(cx - 7.5, cz + 8.5, 2.4, 2.4);
       pushRect(cx + 7.2, cz - 8.5, 2.2, 2.2);
+      pushRect(cx - 1.5, cz + 3.5, 5.2, 0.8);
+      pushRect(cx + 3.5, cz - 1.5, 0.8, 5.2);
       pushRect(cx - 4.2, cz - 2.5, 1.5, 1.5);
       pushRect(cx + 4.2, cz + 2.5, 1.5, 1.5);
     }
@@ -362,14 +403,16 @@ const TAG_OBSTACLE_BOXES: BoxObstacle[] = (() => {
   pushBox(0, 11.3, 61.8, 12.0, 4.6, 0.75);
   pushBox(-4.4, 11.3, 51.3, 2.6, 4.6, 0.7);
   pushBox(4.4, 11.3, 51.3, 2.6, 4.6, 0.7);
+  // Moderation House near Start Hub (-12.5, ground, 44.5)
+  pushBox(-12.5, 3.2, 44.5, 6.4, 5.4, 5.6);
   // Pagoda plinth + cores
   pushBox(26.0, 4.9, -25.0, 10.8, 1.0, 10.8);
   pushBox(26.0, 7.5, -25.0, 4.8, 4.0, 4.8);
   // Shinto Tea House core
   pushBox(-22.0, 3.0, -2.0, 6.8, 4.2, 6.2);
-  // Pinch Chimney walls
-  pushBox(-33.2, 6.5, 16.0, 0.8, 13.2, 7.6);
-  pushBox(-30.7, 6.5, 16.0, 0.8, 13.2, 7.6);
+  // Widened Pinch Chimney walls (spaced clearly)
+  pushBox(-34.2, 6.5, 16.0, 0.8, 13.2, 7.6);
+  pushBox(-29.6, 6.5, 16.0, 0.8, 13.2, 7.6);
   // Boulders
   pushBox(-18.0, 1.1, 21.0, 3.2, 2.4, 3.2);
   pushBox(18.0, 1.0, 4.0, 2.8, 2.2, 2.8);
@@ -587,8 +630,8 @@ function sakuraGroundHeight(x: number, z: number): number {
 }
 
 function nextHallwayStep(fromPos: Vec3, goalPos: Vec3): Vec3 {
-  // Go straight to target only when there is clear corridor/doorway line of sight
-  if (!segmentBlockedByShadowWall(fromPos.x, fromPos.z, goalPos.x, goalPos.z, 0.52)) {
+  // Go straight to target only when there is clear corridor/doorway line of sight with generous wall clearance
+  if (!segmentBlockedByShadowWall(fromPos.x, fromPos.z, goalPos.x, goalPos.z, 0.68)) {
     return goalPos;
   }
 
@@ -608,7 +651,7 @@ function nextHallwayStep(fromPos: Vec3, goalPos: Vec3): Vec3 {
       minAnyS = ds;
       fallbackS = i;
     }
-    if (ds < minVisS && !segmentBlockedByShadowWall(fromPos.x, fromPos.z, node.x, node.z, 0.36)) {
+    if (ds < minVisS && !segmentBlockedByShadowWall(fromPos.x, fromPos.z, node.x, node.z, 0.44)) {
       minVisS = ds;
       startNode = i;
     }
@@ -618,7 +661,7 @@ function nextHallwayStep(fromPos: Vec3, goalPos: Vec3): Vec3 {
       minAnyG = dg;
       fallbackG = i;
     }
-    if (dg < minVisG && !segmentBlockedByShadowWall(goalPos.x, goalPos.z, node.x, node.z, 0.36)) {
+    if (dg < minVisG && !segmentBlockedByShadowWall(goalPos.x, goalPos.z, node.x, node.z, 0.44)) {
       minVisG = dg;
       goalNode = i;
     }
@@ -750,8 +793,58 @@ function sanitizeRoomCode(raw: unknown): string {
 
 function sanitizeName(raw: unknown): string {
   if (typeof raw !== 'string') return 'QuestStar';
-  const cleaned = raw.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 14);
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, MAX_NAME_LEN);
   return cleaned.length > 0 ? cleaned : 'QuestStar';
+}
+
+function resolveUniquePlayerName(
+  raw: unknown,
+  room: GameRoom,
+  playerId: string,
+  isAdmin: boolean,
+): { ok: true; name: string } | { ok: false; error: string } {
+  let base = sanitizeName(raw);
+  const lower = base.toLowerCase();
+
+  // Protect reserved Developer names from non-admin impersonation
+  if (!isAdmin && RESERVED_DEV_NAMES.has(lower)) {
+    return {
+      ok: false,
+      error: `Name "${base}" belongs to a StarBraker Developer and cannot be copied.`,
+    };
+  }
+
+  // Ensure name is not already used in any room by another online player
+  let taken = false;
+  for (const r of rooms.values()) {
+    for (const p of r.players.values()) {
+      if (p.id !== playerId && p.name.toLowerCase() === lower) {
+        taken = true;
+        break;
+      }
+    }
+    if (taken) break;
+  }
+
+  if (taken) {
+    if (base === 'QuestStar') {
+      base = `QuestStar_${Math.floor(100 + Math.random() * 900)}`;
+    } else {
+      return {
+        ok: false,
+        error: `Username "${base}" is already taken online — choose your own unique name.`,
+      };
+    }
+  }
+
+  if (room.bannedNames.has(base.toLowerCase())) {
+    return {
+      ok: false,
+      error: `You were banned from Room ${room.id}.`,
+    };
+  }
+
+  return { ok: true, name: base };
 }
 
 function sanitizeColor(raw: unknown): number {
@@ -824,6 +917,8 @@ function createInitialBots(): ServerBot[] {
     perchIndex: idx % TAG_PERCHES.length,
     hopTimer: 0.2 * idx,
     tagCooldownUntil: 0,
+    lastProgressPos: { ...b.spawn },
+    stuckTicks: 0,
   }));
 }
 
@@ -837,6 +932,8 @@ function createInitialMonster(): ServerMonster {
     alertTimerMs: 0,
     attackCooldownUntil: 0,
     patrolNode: 2,
+    lastProgressPos: { x: 0, y: 1.5, z: -20 },
+    stuckTicks: 0,
   };
 }
 
@@ -859,6 +956,8 @@ function getOrCreateRoom(roomId: string): GameRoom {
         roomSweepCooldownUntil: new Array<number>(HIDING_ROOMS.length).fill(0),
         jukeBias: 0,
       },
+      reports: new Map(),
+      bannedNames: new Set(),
     };
     rooms.set(roomId, room);
   }
@@ -866,7 +965,7 @@ function getOrCreateRoom(roomId: string): GameRoom {
 }
 
 function getActiveBots(room: GameRoom): ServerBot[] {
-  if (room.mode !== 'tag') return [];
+  if (room.mode === 'shadow_hunt') return [];
   const needed = Math.max(0, Math.min(room.bots.length, TARGET_TAG_TOTAL - room.players.size));
   return room.bots.slice(0, needed);
 }
@@ -943,8 +1042,7 @@ function distSq(a: Vec3, b: Vec3): number {
 function startModeRound(room: GameRoom, mode: GameMode, now: number) {
   room.mode = mode;
   room.roundStatus = 'active';
-  room.roundEndsAt =
-    mode === 'tag' ? now + ROUND_DURATION_MS : now + SHADOW_HUNT_ROUND_DURATION_MS;
+  room.roundEndsAt = now + getRoundDurationMs(mode);
   room.roundResetAt = 0;
   room.roundWinners = [];
   room.monster = createInitialMonster();
@@ -958,7 +1056,7 @@ function startModeRound(room: GameRoom, mode: GameMode, now: number) {
     p.flashlightOn = false;
   });
 
-  if (mode === 'tag') {
+  if (mode === 'tag' || mode === 'comp_tag') {
     const activeBots = getActiveBots(room);
     activeBots.forEach((b) => {
       b.isLava = false;
@@ -980,6 +1078,7 @@ function leaveCurrentRoom(socketRoomRef: { room: GameRoom | null; playerId: stri
   const removed = room.players.get(playerId);
   if (removed) {
     room.players.delete(playerId);
+    room.reports.delete(playerId);
     broadcastToRoom(room, { type: 'player:left', id: playerId });
   }
   if (room.players.size === 0) {
@@ -1161,7 +1260,6 @@ async function main() {
 
       if (msg.type === 'room:join') {
         const roomId = sanitizeRoomCode(msg.roomId);
-        const name = sanitizeName(msg.name);
         const colorHex = sanitizeColor(msg.colorHex);
         const isAdmin = verifyAdminToken(msg.adminToken);
         const isBetaUnlocked = verifyBetaToken(msg.betaToken);
@@ -1179,6 +1277,19 @@ async function main() {
           return;
         }
 
+        const existingPlayer = room.players.get(playerId);
+        const nameCheck = existingPlayer?.nameLocked
+          ? { ok: true as const, name: existingPlayer.name }
+          : resolveUniquePlayerName(msg.name, room, playerId, isAdmin);
+        if (!nameCheck.ok) {
+          sendJson(socket, {
+            type: 'room:error',
+            message: nameCheck.error,
+          });
+          return;
+        }
+        const name = nameCheck.name;
+
         if (socketRef.room && socketRef.room.id !== roomId) {
           leaveCurrentRoom(socketRef);
         }
@@ -1189,9 +1300,11 @@ async function main() {
             room.mode === 'shadow_hunt'
               ? { x: 0, y: 1.4, z: 83.0 }
               : { x: 0, y: 10.4, z: 56.5 };
+          const shouldLockName = Boolean(msg.nameLocked) && !/^QuestStar_\d+$/.test(name);
           player = {
             id: playerId,
             name,
+            nameLocked: shouldLockName,
             colorHex,
             pos: spawnPos,
             yaw: 0,
@@ -1221,7 +1334,7 @@ async function main() {
           room.players.set(playerId, player);
           socketRef.room = room;
 
-          if (room.mode === 'tag') {
+          if (room.mode === 'tag' || room.mode === 'comp_tag') {
             const activeBots = getActiveBots(room);
             const anyLava =
               Array.from(room.players.values()).some((p) => p.isLava) ||
@@ -1241,7 +1354,10 @@ async function main() {
             playerId,
           );
         } else {
-          player.name = name;
+          if (!player.nameLocked) {
+            player.name = name;
+            if (msg.nameLocked) player.nameLocked = true;
+          }
           player.colorHex = colorHex;
           player.shirt = shirt;
           player.isAdmin = isAdmin || player.isAdmin;
@@ -1259,7 +1375,7 @@ async function main() {
           totalOnlinePlayers: getTotalPlayersOnline(),
           mode: room.mode,
           roundStatus: room.roundStatus,
-          roundTimeLeft: room.mode === 'tag' ? Math.max(0, (room.roundEndsAt - now) / 1000) : 0,
+          roundTimeLeft: Math.max(0, (room.roundEndsAt - now) / 1000),
           roundWinners: room.roundWinners,
           players: Array.from(room.players.values()).map(serializePlayer),
           bots: getActiveBots(room).map(serializeBot),
@@ -1335,7 +1451,15 @@ async function main() {
       }
 
       if (msg.type === 'player:meta') {
-        if (msg.name !== undefined) player.name = sanitizeName(msg.name);
+        if (msg.name !== undefined && !player.nameLocked) {
+          const check = resolveUniquePlayerName(msg.name, room, playerId, player.isAdmin);
+          if (!check.ok) {
+            sendJson(socket, { type: 'room:error', message: check.error });
+          } else {
+            player.name = check.name;
+            if (msg.nameLocked) player.nameLocked = true;
+          }
+        }
         if (msg.colorHex !== undefined) player.colorHex = sanitizeColor(msg.colorHex);
         return;
       }
@@ -1375,6 +1499,72 @@ async function main() {
         return;
       }
 
+      if (msg.type === 'player:report') {
+        const targetId = typeof msg.targetId === 'string' ? msg.targetId : '';
+        if (!targetId || targetId === playerId) return;
+        const target = room.players.get(targetId);
+        if (!target) return;
+        let reporters = room.reports.get(targetId);
+        if (!reporters) {
+          reporters = new Set();
+          room.reports.set(targetId, reporters);
+        }
+        reporters.add(playerId);
+        const threshold = Math.max(2, Math.ceil(room.players.size * 0.5));
+        if (!target.isAdmin && reporters.size >= threshold) {
+          sendJson(target.socket, {
+            type: 'player:kicked',
+            reason: 'Removed after player reports',
+            banned: false,
+          });
+          room.players.delete(targetId);
+          room.reports.delete(targetId);
+          broadcastToRoom(room, { type: 'player:left', id: targetId });
+          broadcastToRoom(room, {
+            type: 'room:notice',
+            message: `${target.name} was removed from Room ${room.id} after reports.`,
+          });
+        } else {
+          sendJson(socket, {
+            type: 'room:notice',
+            message: `Reported ${target.name} (${reporters.size}/${threshold})`,
+          });
+        }
+        return;
+      }
+
+      if (msg.type === 'admin:action') {
+        if (!player.isAdmin) {
+          sendJson(socket, { type: 'room:error', message: 'AdMiN permission required.' });
+          return;
+        }
+        const targetId = typeof msg.targetId === 'string' ? msg.targetId : '';
+        const action = msg.action === 'ban' ? 'ban' : 'kick';
+        if (!targetId || targetId === playerId) return;
+        const target = room.players.get(targetId);
+        if (!target) return;
+
+        if (action === 'ban') {
+          room.bannedNames.add(target.name.toLowerCase());
+        }
+        sendJson(target.socket, {
+          type: 'player:kicked',
+          reason:
+            action === 'ban'
+              ? `Banned from Room ${room.id} by AdMiN (${player.name})`
+              : `Kicked from Room ${room.id} by AdMiN (${player.name})`,
+          banned: action === 'ban',
+        });
+        room.players.delete(targetId);
+        room.reports.delete(targetId);
+        broadcastToRoom(room, { type: 'player:left', id: targetId });
+        broadcastToRoom(room, {
+          type: 'room:notice',
+          message: `AdMiN ${player.name} ${action === 'ban' ? 'banned' : 'kicked'} ${target.name}!`,
+        });
+        return;
+      }
+
       if (msg.type === 'voice:state') {
         player.micEnabled = Boolean(msg.micEnabled);
         player.speaking = player.micEnabled && Boolean(msg.speaking);
@@ -1401,14 +1591,14 @@ async function main() {
 
       if (msg.type === 'room:set_mode') {
         const nextMode = msg.mode === 'infection' ? 'tag' : msg.mode;
-        if (nextMode !== 'tag' && nextMode !== 'shadow_hunt') return;
+        if (nextMode !== 'tag' && nextMode !== 'comp_tag' && nextMode !== 'shadow_hunt') return;
         startModeRound(room, nextMode, now);
         broadcastToRoom(room, {
           type: 'room:mode',
           mode: room.mode,
           totalOnlinePlayers: getTotalPlayersOnline(),
           roundStatus: room.roundStatus,
-          roundTimeLeft: room.mode === 'tag' ? ROUND_DURATION_MS / 1000 : 0,
+          roundTimeLeft: getRoundDurationMs(room.mode) / 1000,
           bots: getActiveBots(room).map(serializeBot),
           monster: serializeMonster(room),
         });
@@ -1446,7 +1636,8 @@ async function main() {
       const players = Array.from(room.players.values());
       const activeBots = getActiveBots(room);
 
-      if (room.mode === 'tag') {
+      if (room.mode === 'tag' || room.mode === 'comp_tag') {
+        const isComp = room.mode === 'comp_tag';
         if (room.roundStatus === 'active') {
           // Ensure at least 1 Lava Star exists across humans + active bots
           const lavaTotal =
@@ -1508,12 +1699,14 @@ async function main() {
           }
           const lavaBotCount = activeBots.filter((b) => b.isLava).length;
 
-          // AI runs at normal 1.0x player speed!
-          let playerMaxSpeed = 6.2;
+          let playerMaxSpeed = isComp ? 7.2 : 6.2;
           for (const p of players) {
             if (p.speed > playerMaxSpeed) playerMaxSpeed = p.speed;
           }
-          const aiTagSpeed = Math.max(6.2, Math.min(9.5, playerMaxSpeed));
+          const aiTagSpeed = Math.max(
+            isComp ? 7.2 : 6.2,
+            Math.min(isComp ? 10.4 : 9.5, playerMaxSpeed * (isComp ? 1.12 : 1.0)),
+          );
 
           for (let i = 0; i < activeBots.length; i++) {
             const bot = activeBots[i];
@@ -1543,7 +1736,6 @@ async function main() {
               }
               if (goalPos) {
                 const distVal = Math.sqrt(bestD);
-                // Flanking bot cuts off the players' favorite learned escape perch when > 6.5m out
                 if (
                   lavaBotCount >= 2 &&
                   i % 2 === 1 &&
@@ -1558,7 +1750,6 @@ async function main() {
                     z: goalPos.z * 0.58 + hotPerch.z * 0.42,
                   };
                 } else {
-                  // Predict player trajectory + learned juke direction to counter-cut turns!
                   const leadSec = Math.min(0.65, distVal * 0.055);
                   const rx = goalPos.x - bot.pos.x;
                   const rz = goalPos.z - bot.pos.z;
@@ -1601,7 +1792,6 @@ async function main() {
               } else {
                 const perch = TAG_PERCHES[bot.perchIndex % TAG_PERCHES.length];
                 if (distSq(bot.pos, perch) < 9.0) {
-                  // Bias next perch selection toward high-survival perches learned from real players!
                   let nextIdx = (bot.perchIndex + 1 + i) % TAG_PERCHES.length;
                   let bestScore = -Infinity;
                   for (let pIdx = 0; pIdx < TAG_PERCHES.length; pIdx++) {
@@ -1641,11 +1831,11 @@ async function main() {
             bot.hopTimer -= dt;
             const gh0 = sakuraGroundHeight(bot.pos.x, bot.pos.z) + 0.42;
             if (bot.pos.y <= gh0 + 0.12 && bot.hopTimer <= 0) {
-              bot.vel.y = 4.9 + (i % 2) * 0.55;
-              bot.hopTimer = 0.38;
+              bot.vel.y = 5.2 + (i % 2) * 0.55;
+              bot.hopTimer = 0.36;
             }
 
-            const subSteps = 2;
+            const subSteps = 3;
             const subDt = dt / subSteps;
             for (let s = 0; s < subSteps; s++) {
               bot.pos.x += bot.vel.x * subDt;
@@ -1653,18 +1843,37 @@ async function main() {
               bot.pos.z += bot.vel.z * subDt;
               const obs = resolveBotTagObstacles(bot, 0.42);
               if (obs.hitWall) {
-                // Slide sideways around wall/trunk instead of clipping through
                 const side = i % 2 === 0 ? 1 : -1;
                 const tx = -obs.nz * side;
                 const tz = obs.nx * side;
-                bot.vel.x = tx * aiTagSpeed * 0.78 + obs.nx * 0.8;
-                bot.vel.z = tz * aiTagSpeed * 0.78 + obs.nz * 0.8;
+                bot.vel.x = tx * aiTagSpeed * 0.84 + obs.nx * 1.1;
+                bot.vel.z = tz * aiTagSpeed * 0.84 + obs.nz * 1.1;
               }
               const gh = sakuraGroundHeight(bot.pos.x, bot.pos.z) + 0.42;
               if (bot.pos.y < gh) {
                 bot.pos.y = gh;
                 bot.vel.y = 0;
               }
+            }
+
+            // Anti-stuck recovery if trapped on geometry/trunks
+            const movedSq =
+              (bot.pos.x - bot.lastProgressPos.x) * (bot.pos.x - bot.lastProgressPos.x) +
+              (bot.pos.z - bot.lastProgressPos.z) * (bot.pos.z - bot.lastProgressPos.z);
+            if (movedSq < 0.008) {
+              bot.stuckTicks += 1;
+              if (bot.stuckTicks >= 10) {
+                bot.stuckTicks = 0;
+                bot.yaw += (i % 2 === 0 ? 1 : -1) * 1.35;
+                bot.vel.y = 7.8;
+                bot.vel.x = -Math.sin(bot.yaw) * aiTagSpeed;
+                bot.vel.z = -Math.cos(bot.yaw) * aiTagSpeed;
+                bot.perchIndex = (bot.perchIndex + 1) % TAG_PERCHES.length;
+                bot.lastProgressPos = { ...bot.pos };
+              }
+            } else {
+              bot.stuckTicks = 0;
+              bot.lastProgressPos = { ...bot.pos };
             }
 
             const r = Math.hypot(bot.pos.x, bot.pos.z);
@@ -1768,7 +1977,7 @@ async function main() {
             room.roundResetAt = now + ROUND_RESET_DELAY_MS;
           }
         } else if (now >= room.roundResetAt) {
-          startModeRound(room, 'tag', now);
+          startModeRound(room, room.mode, now);
           broadcastToRoom(room, {
             type: 'room:round_reset',
             mode: room.mode,
@@ -1777,7 +1986,7 @@ async function main() {
           });
         }
       } else if (room.mode === 'shadow_hunt') {
-        // Real Humans ONLY (no Star AI bots!), NO timer — endless survival until all caught!
+        // Real Humans ONLY (no Star AI bots!), 3:00 (180s) survival timer!
         if (room.roundStatus === 'active') {
           const m = room.monster;
           let loudestPlayer: ServerPlayer | null = null;
@@ -1897,10 +2106,49 @@ async function main() {
               m.pos.x += vx * subStep;
               m.pos.y = 1.5;
               m.pos.z += vz * subStep;
-              resolveCircleAgainstShadowWalls(m.pos, 0.56);
+              const hit = resolveCircleAgainstShadowWalls(m.pos, 0.56);
+              if (hit) {
+                // Slide tangentially along hiding-room/corridor walls rather than wedging flat against them
+                const tx = -vz;
+                const tz = vx;
+                m.pos.x += tx * subStep * 0.45;
+                m.pos.z += tz * subStep * 0.45;
+                resolveCircleAgainstShadowWalls(m.pos, 0.56);
+              }
               m.pos.z = Math.min(62.2, m.pos.z);
             }
             m.yaw = Math.atan2(-dx, -dz);
+          }
+
+          // Anti-stuck recovery if monster gets wedged on a partition/corner
+          const mMovedSq =
+            (m.pos.x - m.lastProgressPos.x) * (m.pos.x - m.lastProgressPos.x) +
+            (m.pos.z - m.lastProgressPos.z) * (m.pos.z - m.lastProgressPos.z);
+          if (mMovedSq < 0.01) {
+            m.stuckTicks += 1;
+            if (m.stuckTicks >= 10) {
+              m.stuckTicks = 0;
+              let nearestIdx = 0;
+              let bestNodeD = Infinity;
+              for (let nIdx = 0; nIdx < HALLWAY_NODES.length; nIdx++) {
+                const node = HALLWAY_NODES[nIdx];
+                if (segmentBlockedByShadowWall(m.pos.x, m.pos.z, node.x, node.z, 0.42)) continue;
+                const d = distSq(m.pos, node);
+                if (d < bestNodeD) {
+                  bestNodeD = d;
+                  nearestIdx = nIdx;
+                }
+              }
+              const hop = HALLWAY_NODES[nearestIdx];
+              m.pos.x = m.pos.x * 0.55 + hop.x * 0.45;
+              m.pos.z = m.pos.z * 0.55 + hop.z * 0.45;
+              resolveCircleAgainstShadowWalls(m.pos, 0.56);
+              m.patrolNode = (nearestIdx + 1) % HALLWAY_NODES.length;
+              m.lastProgressPos = { ...m.pos };
+            }
+          } else {
+            m.stuckTicks = 0;
+            m.lastProgressPos = { ...m.pos };
           }
 
           if (now >= m.attackCooldownUntil) {
@@ -1940,7 +2188,7 @@ async function main() {
             type: 'room:round_reset',
             mode: room.mode,
             roundStatus: room.roundStatus,
-            roundTimeLeft: 0,
+            roundTimeLeft: SHADOW_HUNT_ROUND_DURATION_MS / 1000,
           });
         }
       }
@@ -1951,7 +2199,7 @@ async function main() {
         maxPlayers: getMaxPlayersForRoom(room),
         totalOnlinePlayers: getTotalPlayersOnline(),
         roundStatus: room.roundStatus,
-        roundTimeLeft: room.mode === 'tag' ? Math.max(0, (room.roundEndsAt - now) / 1000) : 0,
+        roundTimeLeft: Math.max(0, (room.roundEndsAt - now) / 1000),
         roundWinners: room.roundWinners,
         players: players.map(serializePlayer),
         bots: activeBots.map(serializeBot),

@@ -27,10 +27,11 @@ import {
   LocomotionStyle,
   MonsterSnapshot,
   RemotePlayerSnapshot,
+  rgb10ToHex,
   StarBadge,
   StarShirt,
 } from './types';
-import { VrMenu3D } from './vrMenu';
+import { HouseModerationBoard3D, StartMenu3D } from './vrMenu';
 import { VoiceChatManager } from './voiceChat';
 import { buildCanopyWorld, CanopyWorld } from './world';
 
@@ -47,7 +48,14 @@ interface TrackedXrHand {
 }
 
 const STORAGE_NAME_KEY = 'starbraker_vr_username';
+const STORAGE_NAME_LOCKED_KEY = 'starbraker_vr_name_locked';
 const STORAGE_COLOR_KEY = 'starbraker_color_hex';
+const STORAGE_SHIRT_UNLOCKED_KEY = 'starbraker_shirt_unlocked';
+const STORAGE_SHIRT_EQUIPPED_KEY = 'starbraker_shirt_equipped';
+const STORAGE_BETA_BADGE_EQUIPPED_KEY = 'starbraker_beta_badge_equipped';
+const STORAGE_ADMIN_BADGE_EQUIPPED_KEY = 'starbraker_admin_badge_equipped';
+
+const RESERVED_DEV_NAMES = new Set(['dat1dudeykvr', 'lake', 'indigo']);
 
 const _camTarget = new THREE.Vector3();
 const _camDesired = new THREE.Vector3();
@@ -60,6 +68,10 @@ const _vrHeadWorldPos = new THREE.Vector3();
 const _vrHeadWorldQuat = new THREE.Quaternion();
 const _vrHeadEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 const _rightAimDir = new THREE.Vector3(0, 0, -1);
+const _rightRayOrigin = new THREE.Vector3();
+const _rayMatrix = new THREE.Matrix4();
+const _clickRaycaster = new THREE.Raycaster();
+const _ndcMouse = new THREE.Vector2();
 
 function detectSoftwareGl(): boolean {
   try {
@@ -91,7 +103,8 @@ export class CanopyGameEngine {
   private remotePlayers!: RemotePlayerManager;
   private multiplayer!: MultiplayerClient;
   private voiceChat!: VoiceChatManager;
-  private vrMenu!: VrMenu3D;
+  private startMenu!: StartMenu3D;
+  private houseBoard!: HouseModerationBoard3D;
   private playerGorilla!: GorillaRig;
   private locomotion = new GorillaLocomotion();
 
@@ -105,6 +118,7 @@ export class CanopyGameEngine {
   private prevVrResetBtn = false;
   private prevVrFlashlightBtn = false;
   private prevVrRightTrigger = false;
+  private prevVrAdminToggleBtn = false;
   private vrSupported = false;
   private isVrActive = false;
 
@@ -113,13 +127,16 @@ export class CanopyGameEngine {
   private playerColorHex = GORILLA_COLORS[0].hex;
   private readonly armPower = 1.0;
 
-  // Player-only rare cosmetics, Admin & Beta session (tokens kept in memory only!)
+  // Player-only rare cosmetics, Admin & Beta session (tokens kept in memory / local storage)
   private playerShirt: StarShirt = null;
+  private shirtUnlocked = false;
   private playerBadge: StarBadge = null;
   private playerBetaBadge = false;
   private isAdmin = false;
   private adminClaimed = false;
   private adminToken: string | null = null;
+  private adminStickMode: 'kick' | 'ban' = 'kick';
+  private adminStickTarget: { id: string; name: string } | null = null;
   private isBetaUnlocked = false;
   private betaClaimed = false;
   private betaToken: string | null = null;
@@ -127,6 +144,7 @@ export class CanopyGameEngine {
   // Multiplayer & VR Username state
   private roomId = 'SAKURA';
   private vrUsername = `QuestStar_${Math.floor(100 + Math.random() * 900)}`;
+  private vrUsernameLocked = false;
   private mpConnected = false;
   private totalOnlinePlayers = 1;
   private maxRoomPlayers = 10;
@@ -137,7 +155,7 @@ export class CanopyGameEngine {
   // Mode & Horror Monster state
   private playerIsLava = false;
   private tagsCount = 0;
-  private roundTimeLeft = 120;
+  private roundTimeLeft = 150;
   private roundStatus: 'active' | 'lava_win' | 'survivors_win' = 'active';
   private roundWinners: string[] = [];
   private wristWinnerNames: string[] = [];
@@ -220,11 +238,15 @@ export class CanopyGameEngine {
       try {
         const savedName = window.localStorage.getItem(STORAGE_NAME_KEY);
         if (savedName && savedName.trim().length > 0) {
-          this.vrUsername = savedName.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 14) || this.vrUsername;
+          this.vrUsername = savedName.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 20) || this.vrUsername;
         }
-        const savedCol = Number(window.localStorage.getItem(STORAGE_COLOR_KEY));
-        if (GORILLA_COLORS.some((c) => c.hex === savedCol)) {
-          this.playerColorHex = savedCol;
+        this.vrUsernameLocked = window.localStorage.getItem(STORAGE_NAME_LOCKED_KEY) === '1';
+        const rawCol = window.localStorage.getItem(STORAGE_COLOR_KEY);
+        if (rawCol !== null) {
+          const savedCol = Number(rawCol);
+          if (Number.isFinite(savedCol) && savedCol >= 0 && savedCol <= 0xffffff) {
+            this.playerColorHex = Math.floor(savedCol);
+          }
         }
         const savedAdmin = window.localStorage.getItem('starbraker_admin_token');
         if (savedAdmin) {
@@ -235,6 +257,16 @@ export class CanopyGameEngine {
         if (savedBeta) {
           this.betaToken = savedBeta;
           this.isBetaUnlocked = true;
+        }
+        this.shirtUnlocked = window.localStorage.getItem(STORAGE_SHIRT_UNLOCKED_KEY) === '1';
+        if (this.shirtUnlocked && window.localStorage.getItem(STORAGE_SHIRT_EQUIPPED_KEY) === '1') {
+          this.playerShirt = 'beta_tester';
+        }
+        if (this.isAdmin && window.localStorage.getItem(STORAGE_ADMIN_BADGE_EQUIPPED_KEY) === '1') {
+          this.playerBadge = 'admin';
+        }
+        if (this.isBetaUnlocked && window.localStorage.getItem(STORAGE_BETA_BADGE_EQUIPPED_KEY) === '1') {
+          this.playerBetaBadge = true;
         }
       } catch {
         // Ignore storage errors
@@ -285,11 +317,15 @@ export class CanopyGameEngine {
       this.adminToken = data.token;
       this.isAdmin = true;
       this.adminClaimed = true;
+      this.playerBadge = 'admin';
       try {
         window.localStorage.setItem('starbraker_admin_token', data.token);
+        window.localStorage.setItem(STORAGE_ADMIN_BADGE_EQUIPPED_KEY, '1');
       } catch {}
+      setGorillaCosmetics(this.playerGorilla, this.playerShirt, this.playerBadge, this.playerBetaBadge);
       this.multiplayer?.sendAdminAuth(data.token);
-      this.setBanner('AdMiN Unlocked! Press the black-and-white AdMiN button in Start Hub!');
+      this.multiplayer?.sendCosmetics(this.playerShirt, this.playerBadge, this.playerBetaBadge);
+      this.setBanner('AdMiN & AdMiN Stick Unlocked! Toggle anytime inside Start Menu.');
       this.emitHud();
       return { ok: true };
     } catch {
@@ -334,6 +370,7 @@ export class CanopyGameEngine {
       this.playerBetaBadge = true;
       try {
         window.localStorage.setItem('starbraker_beta_token', data.token);
+        window.localStorage.setItem(STORAGE_BETA_BADGE_EQUIPPED_KEY, '1');
       } catch {}
       setGorillaCosmetics(this.playerGorilla, this.playerShirt, this.playerBadge, this.playerBetaBadge);
       this.multiplayer?.sendBetaAuth(data.token);
@@ -480,6 +517,12 @@ export class CanopyGameEngine {
       furTexture: textures.fur,
     });
     this.scene.add(this.playerGorilla.root);
+    setGorillaCosmetics(
+      this.playerGorilla,
+      this.playerShirt,
+      this.playerBadge,
+      this.playerBetaBadge,
+    );
     this.syncPlayerVisibility();
 
     const mirrorRes = this.isSoftwareGl ? 256 : 512;
@@ -495,7 +538,13 @@ export class CanopyGameEngine {
 
     this.bots = new BotManager(this.scene, textures.fur);
     this.remotePlayers = new RemotePlayerManager(this.scene, textures.fur);
-    this.vrMenu = new VrMenu3D(this.scene);
+    this.startMenu = new StartMenu3D(this.scene);
+    this.startMenu.setAnchor(this.world.menuAnchors.sakura.pos, this.world.menuAnchors.sakura.rotY);
+    this.houseBoard = new HouseModerationBoard3D(this.scene);
+    this.houseBoard.setAnchor(
+      this.world.houseBoardAnchors.sakura.pos,
+      this.world.houseBoardAnchors.sakura.rotY,
+    );
 
     const ringGeo = new THREE.RingGeometry(0.11, 0.22, 18);
     for (let i = 0; i < 14; i++) {
@@ -537,6 +586,7 @@ export class CanopyGameEngine {
         isSelf: p.id === selfId,
         micEnabled: Boolean(p.micEnabled),
         speaking: Boolean(p.speaking),
+        mutedBySelf: this.voiceChat ? this.voiceChat.isPeerMuted(p.id) : false,
         shirt: p.shirt ?? null,
         badge: p.badge ?? null,
         betaBadge: Boolean(p.betaBadge),
@@ -576,7 +626,8 @@ export class CanopyGameEngine {
       this.voiceChat.syncPeers(data.players.filter((p) => p.id !== selfId).map((p) => p.id));
       syncRoster(data.players);
 
-      this.bots.setVisible(this.mode === 'tag' && this.latestServerBots.length > 0);
+      const isTagLike = this.mode === 'tag' || this.mode === 'comp_tag';
+      this.bots.setVisible(isTagLike && this.latestServerBots.length > 0);
       this.bots.setMonsterVisible(this.mode === 'shadow_hunt');
 
       const prevStatus = this.roundStatus;
@@ -686,12 +737,15 @@ export class CanopyGameEngine {
           this.roundTimeLeft = data.roundTimeLeft;
           this.roundWinners = [];
           if (data.monster) this.remoteMonster = data.monster;
-          this.bots.setVisible(data.mode === 'tag' && this.latestServerBots.length > 0);
+          const isTagLike = data.mode === 'tag' || data.mode === 'comp_tag';
+          this.bots.setVisible(isTagLike && this.latestServerBots.length > 0);
           this.bots.setMonsterVisible(data.mode === 'shadow_hunt');
           this.setBanner(
             data.mode === 'shadow_hunt'
-              ? 'Haunted Labyrinth SHADOW HUNT (No Timer) — [A] = Light, Hide in Dark Rooms!'
-              : 'Switched to Japan Sakura TAG (2:00 Timer)!',
+              ? 'Haunted Labyrinth SHADOW HUNT (3:00 Timer) — [A] = Light, Hide in Dark Rooms!'
+              : data.mode === 'comp_tag'
+                ? 'Switched to Japan Sakura COMP TAG (2:30 Timer · Competitive)!'
+                : 'Switched to Japan Sakura TAG (2:30 Timer)!',
           );
           this.emitHud();
         },
@@ -705,6 +759,15 @@ export class CanopyGameEngine {
         },
         onAdminVerified: (ok) => {
           this.isAdmin = ok;
+          if (!ok && this.playerBadge === 'admin') {
+            this.playerBadge = null;
+            setGorillaCosmetics(
+              this.playerGorilla,
+              this.playerShirt,
+              this.playerBadge,
+              this.playerBetaBadge,
+            );
+          }
           this.emitHud();
         },
         onBetaVerified: (ok) => {
@@ -714,11 +777,27 @@ export class CanopyGameEngine {
         onVoiceSignal: (fromId, signal) => {
           void this.voiceChat.handleSignal(fromId, signal);
         },
+        onKicked: ({ reason, banned }) => {
+          soundEngine.playButtonClick(false);
+          this.setBanner(banned ? `BANNED: ${reason}` : `KICKED: ${reason}`);
+          this.emitHud();
+        },
+        onNotice: (message) => {
+          this.setBanner(message);
+          this.emitHud();
+        },
         onError: (msg) => {
           this.setBanner(msg);
+          this.emitHud();
         },
       },
     );
+    this.multiplayer.nameLocked = this.vrUsernameLocked;
+    this.multiplayer.adminToken = this.adminToken;
+    this.multiplayer.betaToken = this.betaToken;
+    this.multiplayer.shirt = this.playerShirt;
+    this.multiplayer.badge = this.playerBadge;
+    this.multiplayer.betaBadge = this.playerBetaBadge;
   }
 
   private bindEvents() {
@@ -726,16 +805,57 @@ export class CanopyGameEngine {
     const dom = this.renderer.domElement;
     dom.addEventListener('webglcontextlost', this.handleWebglLostBound);
     dom.addEventListener('webglcontextrestored', this.handleWebglRestoredBound);
+    dom.addEventListener('pointerdown', (e) => {
+      if (this.isVrActive || e.button !== 0) return;
+      const rect = dom.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      _ndcMouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      _ndcMouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      _clickRaycaster.setFromCamera(_ndcMouse, this.camera);
+      const hitMenu = this.startMenu.handleClickRay(
+        _clickRaycaster.ray.origin,
+        _clickRaycaster.ray.direction,
+        this.buildMenuState(),
+        this.getMenuActions(),
+      );
+      if (hitMenu) {
+        soundEngine.playButtonClick(true);
+        this.emitHud();
+        return;
+      }
+      const hitBoard = this.houseBoard.handleRay(
+        _clickRaycaster.ray.origin,
+        _clickRaycaster.ray.direction,
+        true,
+        this.mpRoster,
+        this.isAdmin,
+        this.getBoardActions(),
+      );
+      if (hitBoard) {
+        soundEngine.playButtonClick(true);
+        this.emitHud();
+      }
+    });
 
     this.renderer.xr.addEventListener('sessionstart', () => {
       this.isVrActive = true;
+      try {
+        this.renderer.xr.setFramebufferScaleFactor(1.15);
+      } catch {
+        // Ignore unsupported framebuffer scaling
+      }
+      this.camera.position.set(0, 1.6, 0);
+      this.camera.rotation.set(0, 0, 0);
       this.resetPlayerPosition();
+      this.playerRig.position.copy(this.locomotion.rigFloorPos);
+      this.playerRig.rotation.set(0, this.locomotion.rigYaw, 0);
+      this.playerRig.updateMatrixWorld(true);
       this.syncPlayerVisibility();
       this.emitHud();
     });
     this.renderer.xr.addEventListener('sessionend', () => {
       this.isVrActive = false;
-      this.vrMenu.close();
+      this.startMenu.close();
       this.syncPlayerVisibility();
       this.emitHud();
     });
@@ -750,24 +870,11 @@ export class CanopyGameEngine {
   }
 
   public toggleVrMenu() {
-    if (this.isVrActive) {
-      const xrCam = this.renderer.xr.getCamera();
-      xrCam.updateMatrixWorld(true);
-      xrCam.getWorldPosition(_vrHeadWorldPos);
-      xrCam.getWorldQuaternion(_vrHeadWorldQuat);
-      if (_vrHeadWorldPos.lengthSq() < 0.1 || !Number.isFinite(_vrHeadWorldPos.x)) {
-        _vrHeadWorldPos.set(
-          this.locomotion.bodyPos.x,
-          this.locomotion.bodyPos.y + 0.42,
-          this.locomotion.bodyPos.z,
-        );
-        _vrHeadWorldQuat.setFromAxisAngle(_up, this.locomotion.headYaw);
-      }
-    } else {
-      _vrHeadWorldPos.copy(this.camera.position);
-      _vrHeadWorldQuat.copy(this.camera.quaternion);
-    }
-    this.vrMenu.toggle(_vrHeadWorldPos, _vrHeadWorldQuat);
+    const anchor =
+      this.mode === 'shadow_hunt'
+        ? this.world.menuAnchors.hall
+        : this.world.menuAnchors.sakura;
+    this.startMenu.toggleAt(anchor.pos, anchor.rotY);
     this.emitHud();
   }
 
@@ -810,8 +917,10 @@ export class CanopyGameEngine {
     }
     this.setBanner(
       mode === 'shadow_hunt'
-        ? 'Haunted Labyrinth Shadow Hunt (No Timer) — [A] Right Hand = Light!'
-        : 'Japan Sakura Tag Active (2:00 Timer)!',
+        ? 'Haunted Labyrinth Shadow Hunt (3:00 Timer) — [A] Right Hand = Light!'
+        : mode === 'comp_tag'
+          ? 'Japan Sakura Comp Tag Active (2:30 Timer · Competitive)!'
+          : 'Japan Sakura Tag Active (2:30 Timer)!',
     );
     this.emitHud();
   }
@@ -820,9 +929,18 @@ export class CanopyGameEngine {
     const modeChanged = this.mode !== mode;
     this.mode = mode;
     this.world.setModeTheme(mode);
-    if (mode !== 'tag') {
+    if (mode === 'shadow_hunt') {
       this.world.setMirrorActive(false);
     }
+    const menuAnchor =
+      mode === 'shadow_hunt' ? this.world.menuAnchors.hall : this.world.menuAnchors.sakura;
+    this.startMenu.setAnchor(menuAnchor.pos, menuAnchor.rotY);
+    const boardAnchor =
+      mode === 'shadow_hunt'
+        ? this.world.houseBoardAnchors.hall
+        : this.world.houseBoardAnchors.sakura;
+    this.houseBoard.setAnchor(boardAnchor.pos, boardAnchor.rotY);
+
     this.horrorFlashlight.intensity = !this.isVrActive && mode === 'shadow_hunt' ? 0.65 : 0;
     if (modeChanged) {
       if (mode === 'shadow_hunt') {
@@ -858,16 +976,39 @@ export class CanopyGameEngine {
     this.emitHud();
   }
 
-  public setVrUsername(name: string) {
-    const clean = name.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 14) || 'QuestStar';
+  public setVrUsername(name: string, lockNow = false) {
+    if (this.vrUsernameLocked) {
+      this.setBanner('Username is locked forever (one-time name policy).');
+      this.emitHud();
+      return;
+    }
+    const clean = name.trim().replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 20) || 'QuestStar';
+    if (RESERVED_DEV_NAMES.has(clean.toLowerCase()) && !this.isAdmin) {
+      this.setBanner(`"${clean}" is a reserved Developer name.`);
+      this.emitHud();
+      return;
+    }
     this.vrUsername = clean;
+    if (lockNow) {
+      this.vrUsernameLocked = true;
+    }
     try {
       window.localStorage.setItem(STORAGE_NAME_KEY, clean);
+      if (lockNow) {
+        window.localStorage.setItem(STORAGE_NAME_LOCKED_KEY, '1');
+      }
     } catch {
       // Ignore storage errors
     }
-    this.multiplayer.updateMeta(clean, this.playerColorHex);
+    this.multiplayer.updateMeta(clean, this.playerColorHex, lockNow);
+    if (lockNow) {
+      this.setBanner(`Username permanently locked as "${clean}".`);
+    }
     this.emitHud();
+  }
+
+  public setPlayerRgb10(r: number, g: number, b: number) {
+    this.setPlayerColor(rgb10ToHex(r, g, b));
   }
 
   public setPlayerColor(hex: number) {
@@ -879,6 +1020,112 @@ export class CanopyGameEngine {
     }
     setGorillaAppearance(this.playerGorilla, hex, this.playerIsLava);
     this.multiplayer?.updateMeta(this.vrUsername, hex);
+    this.emitHud();
+  }
+
+  public toggleShirtCosmetic() {
+    if (!this.shirtUnlocked) {
+      this.setBanner('Find & press the secret red button behind the stump to unlock BETA Shirt!');
+      this.emitHud();
+      return;
+    }
+    this.playerShirt = this.playerShirt === 'beta_tester' ? null : 'beta_tester';
+    try {
+      window.localStorage.setItem(
+        STORAGE_SHIRT_EQUIPPED_KEY,
+        this.playerShirt === 'beta_tester' ? '1' : '0',
+      );
+    } catch {}
+    setGorillaCosmetics(
+      this.playerGorilla,
+      this.playerShirt,
+      this.playerBadge,
+      this.playerBetaBadge,
+    );
+    this.multiplayer?.sendCosmetics(this.playerShirt, this.playerBadge, this.playerBetaBadge);
+    this.setBanner(
+      this.playerShirt === 'beta_tester' ? 'BETA TESTER Shirt Equipped!' : 'Removed BETA TESTER Shirt',
+    );
+    this.emitHud();
+  }
+
+  public toggleBetaBadgeCosmetic() {
+    if (!this.isBetaUnlocked) {
+      this.setBanner('Enter Beta Code (4465) in Beta drawer to unlock BETA TESTER Badge!');
+      this.emitHud();
+      return;
+    }
+    this.playerBetaBadge = !this.playerBetaBadge;
+    try {
+      window.localStorage.setItem(
+        STORAGE_BETA_BADGE_EQUIPPED_KEY,
+        this.playerBetaBadge ? '1' : '0',
+      );
+    } catch {}
+    setGorillaCosmetics(
+      this.playerGorilla,
+      this.playerShirt,
+      this.playerBadge,
+      this.playerBetaBadge,
+    );
+    this.multiplayer?.sendCosmetics(this.playerShirt, this.playerBadge, this.playerBetaBadge);
+    this.setBanner(
+      this.playerBetaBadge ? 'BETA TESTER Badge Equipped!' : 'Removed BETA TESTER Badge',
+    );
+    this.emitHud();
+  }
+
+  public toggleAdminBadgeCosmetic() {
+    if (!this.isAdmin) {
+      this.setBanner('Owner AdMiN passcode required first!');
+      this.emitHud();
+      return;
+    }
+    this.playerBadge = this.playerBadge === 'admin' ? null : 'admin';
+    try {
+      window.localStorage.setItem(
+        STORAGE_ADMIN_BADGE_EQUIPPED_KEY,
+        this.playerBadge === 'admin' ? '1' : '0',
+      );
+    } catch {}
+    setGorillaCosmetics(
+      this.playerGorilla,
+      this.playerShirt,
+      this.playerBadge,
+      this.playerBetaBadge,
+    );
+    this.multiplayer?.sendCosmetics(this.playerShirt, this.playerBadge, this.playerBetaBadge);
+    this.setBanner(
+      this.playerBadge === 'admin'
+        ? 'AdMiN Badge & AdMiN Stick Equipped!'
+        : 'Removed AdMiN Badge & Stick',
+    );
+    this.emitHud();
+  }
+
+  public togglePeerMute(peerId: string) {
+    const next = !this.voiceChat.isPeerMuted(peerId);
+    this.voiceChat.setPeerMuted(peerId, next);
+    this.mpRoster = this.mpRoster.map((p) =>
+      p.id === peerId ? { ...p, mutedBySelf: next } : p,
+    );
+    this.emitHud();
+  }
+
+  public reportPlayer(targetId: string, targetName: string) {
+    this.multiplayer?.reportPlayer(targetId, 'Player Board Report');
+    this.setBanner(`Reported ${targetName}.`);
+    this.emitHud();
+  }
+
+  public adminActionPlayer(targetId: string, targetName: string, action: 'kick' | 'ban') {
+    if (!this.isAdmin) {
+      this.setBanner('Owner AdMiN required for Kick/Ban!');
+      this.emitHud();
+      return;
+    }
+    this.multiplayer?.adminAction(targetId, action);
+    this.setBanner(`AdMiN ${action.toUpperCase()} sent for ${targetName}.`);
     this.emitHud();
   }
 
@@ -898,7 +1145,7 @@ export class CanopyGameEngine {
 
   private startRound(mode: GameMode) {
     this.tagsCount = 0;
-    this.roundTimeLeft = 150;
+    this.roundTimeLeft = mode === 'shadow_hunt' ? 180 : 150;
     this.roundStatus = 'active';
     this.roundWinners = [];
     this.roundResetDelay = 0;
@@ -918,7 +1165,8 @@ export class CanopyGameEngine {
         this.bots.resetAll(0);
       }
     } else {
-      this.bots.setVisible(mode === 'tag' && this.latestServerBots.length > 0);
+      const isTagLike = mode === 'tag' || mode === 'comp_tag';
+      this.bots.setVisible(isTagLike && this.latestServerBots.length > 0);
       this.bots.setMonsterVisible(mode === 'shadow_hunt');
     }
     this.emitHud();
@@ -991,7 +1239,7 @@ export class CanopyGameEngine {
   }
 
   private renderStartMirror(dt: number) {
-    if (this.mode !== 'tag') {
+    if (this.mode !== 'tag' && this.mode !== 'comp_tag') {
       this.world.setMirrorActive(false);
       return;
     }
@@ -1029,7 +1277,7 @@ export class CanopyGameEngine {
     this.mirrorCam.lookAt(this.mirrorEyePos.x, this.mirrorEyePos.y, this.mirrorEyePos.z);
     this.mirrorCam.updateMatrixWorld(true);
 
-    const near = 0.08;
+    const near = Math.max(0.05, distToMirror - 0.02);
     const scale = near / distToMirror;
     const halfW = 3.35 * 0.5;
     const halfH = 2.75 * 0.5;
@@ -1113,13 +1361,84 @@ export class CanopyGameEngine {
     };
   }
 
+  private buildMenuState() {
+    const isTagLike = this.mode === 'tag' || this.mode === 'comp_tag';
+    const totalStars = this.mpConnected
+      ? 1 + this.remotePlayers.getCount() + (isTagLike ? this.latestServerBots.length : 0)
+      : this.mode === 'shadow_hunt'
+        ? 1
+        : 1 + this.bots.bots.length;
+    const survivorsCount = this.mpConnected
+      ? this.mpRoster.filter((p) => !p.isLava).length +
+        (isTagLike ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
+      : (this.playerIsLava ? 0 : 1) +
+        (isTagLike ? this.bots.bots.filter((b) => !b.isLava).length : 0);
+    const starsOnline = 1 + this.remotePlayers.getCount();
+    const totalOnlinePlayers = this.mpConnected
+      ? Math.max(starsOnline, this.totalOnlinePlayers)
+      : 1;
+
+    return {
+      vrUsername: this.vrUsername,
+      roomId: this.roomId,
+      mode: this.mode,
+      playerIsLava: this.playerIsLava,
+      survivorsCount,
+      totalStars,
+      starsOnline,
+      maxRoomPlayers: this.maxRoomPlayers,
+      totalOnlinePlayers,
+      roundTimeLeft: this.roundTimeLeft,
+      colorHex: this.playerColorHex,
+      muted: soundEngine.isMuted(),
+      micState: this.voiceChat.micState,
+      loudness: this.effectiveLoudness,
+      tooLoud: this.tooLoud,
+      shirt: this.playerShirt,
+      shirtUnlocked: this.shirtUnlocked,
+      badge: this.playerBadge,
+      isAdmin: this.isAdmin,
+      betaBadge: this.playerBetaBadge,
+      isBetaUnlocked: this.isBetaUnlocked,
+    };
+  }
+
+  private getMenuActions() {
+    return {
+      onSelectColor: (hex: number) => this.setPlayerColor(hex),
+      onJoinRoom: (room: string) => this.joinRoom(room),
+      onSelectMode: (mode: GameMode) => this.setMode(mode),
+      onToggleShirt: () => this.toggleShirtCosmetic(),
+      onToggleBetaBadge: () => this.toggleBetaBadgeCosmetic(),
+      onToggleAdminBadge: () => this.toggleAdminBadgeCosmetic(),
+      onReturnToHub: () => this.resetPlayerPosition(),
+      onToggleMic: () => {
+        void this.toggleVoiceMic();
+      },
+      onToggleMute: () => {
+        this.syncSpeakerMuted(!soundEngine.isMuted());
+      },
+    };
+  }
+
+  private getBoardActions() {
+    return {
+      onTogglePeerMute: (id: string) => this.togglePeerMute(id),
+      onReportPlayer: (id: string, name: string) => this.reportPlayer(id, name),
+      onAdminAction: (id: string, name: string, action: 'kick' | 'ban') =>
+        this.adminActionPlayer(id, name, action),
+    };
+  }
+
   private checkWorldButtonPresses(
     leftHaptic?: VrControllerSample['hapticActuator'],
     rightHaptic?: VrControllerSample['hapticActuator'],
   ) {
-    if (this.mode !== 'tag') return;
     for (const btn of this.world.buttons) {
+      if (btn.modeFilter === 'sakura' && this.mode === 'shadow_hunt') continue;
+      if (btn.modeFilter === 'shadow_hunt' && this.mode !== 'shadow_hunt') continue;
       if (btn.cooldown > 0) continue;
+
       const dLeft = this.locomotion.leftHand.worldPos.distanceTo(btn.worldPos);
       const dRight = this.locomotion.rightHand.worldPos.distanceTo(btn.worldPos);
       const hitLeft = dLeft < btn.radius;
@@ -1128,9 +1447,18 @@ export class CanopyGameEngine {
 
       btn.cooldown = 0.75;
       btn.pressAnim = 1.0;
+      const h = hitLeft ? leftHaptic : rightHaptic;
 
       if (btn.id === 'beta_shirt') {
+        this.shirtUnlocked = true;
         this.playerShirt = this.playerShirt === 'beta_tester' ? null : 'beta_tester';
+        try {
+          window.localStorage.setItem(STORAGE_SHIRT_UNLOCKED_KEY, '1');
+          window.localStorage.setItem(
+            STORAGE_SHIRT_EQUIPPED_KEY,
+            this.playerShirt === 'beta_tester' ? '1' : '0',
+          );
+        } catch {}
         setGorillaCosmetics(
           this.playerGorilla,
           this.playerShirt,
@@ -1146,73 +1474,16 @@ export class CanopyGameEngine {
         this.spawnImpactPulse(btn.worldPos, _up, 0xef4444, 1.3);
         this.setBanner(
           this.playerShirt === 'beta_tester'
-            ? 'Equipped secret BETA TESTER Red Shirt!'
-            : 'Removed BETA TESTER Shirt',
+            ? 'Unlocked & Equipped BETA TESTER Shirt!'
+            : 'Removed BETA TESTER Shirt (See Cosmetics in Menu)',
         );
-        const h = hitLeft ? leftHaptic : rightHaptic;
         void h?.pulse(0.75, 65);
         this.emitHud();
-      } else if (btn.id === 'admin_badge') {
-        if (!this.isAdmin) {
-          soundEngine.playButtonClick(false);
-          this.setBanner('AdMiN ONLY — Unlock Admin passcode in browser menu first!');
-          const h = hitLeft ? leftHaptic : rightHaptic;
-          void h?.pulse(0.35, 35);
-          this.emitHud();
-          continue;
-        }
-        this.playerBadge = this.playerBadge === 'admin' ? null : 'admin';
-        setGorillaCosmetics(
-          this.playerGorilla,
-          this.playerShirt,
-          this.playerBadge,
-          this.playerBetaBadge,
-        );
-        this.multiplayer?.sendCosmetics(
-          this.playerShirt,
-          this.playerBadge,
-          this.playerBetaBadge,
-        );
-        soundEngine.playButtonClick(true);
-        this.spawnImpactPulse(btn.worldPos, _up, 0xffffff, 1.4);
-        this.setBanner(
-          this.playerBadge === 'admin'
-            ? 'Equipped AdMiN Black-and-White Badge!'
-            : 'Removed AdMiN Badge',
-        );
-        const h = hitLeft ? leftHaptic : rightHaptic;
-        void h?.pulse(0.85, 70);
-        this.emitHud();
-      } else if (btn.id === 'beta_badge') {
-        if (!this.isBetaUnlocked) {
-          soundEngine.playButtonClick(false);
-          this.setBanner('BETA TESTER Badge locked — Enter Beta Code in browser menu first!');
-          const h = hitLeft ? leftHaptic : rightHaptic;
-          void h?.pulse(0.35, 35);
-          this.emitHud();
-          continue;
-        }
-        this.playerBetaBadge = !this.playerBetaBadge;
-        setGorillaCosmetics(
-          this.playerGorilla,
-          this.playerShirt,
-          this.playerBadge,
-          this.playerBetaBadge,
-        );
-        this.multiplayer?.sendCosmetics(
-          this.playerShirt,
-          this.playerBadge,
-          this.playerBetaBadge,
-        );
-        soundEngine.playButtonClick(true);
-        this.spawnImpactPulse(btn.worldPos, _up, 0xdc2626, 1.4);
-        this.setBanner(
-          this.playerBetaBadge
-            ? 'Equipped BETA TESTER Badge!'
-            : 'Removed BETA TESTER Badge',
-        );
-        const h = hitLeft ? leftHaptic : rightHaptic;
-        void h?.pulse(0.85, 70);
+      } else if (btn.id === 'menu_button') {
+        this.toggleVrMenu();
+        soundEngine.playButtonClick(this.startMenu.open);
+        this.spawnImpactPulse(btn.worldPos, _up, 0xf59e0b, 1.3);
+        void h?.pulse(0.65, 50);
         this.emitHud();
       }
     }
@@ -1234,7 +1505,9 @@ export class CanopyGameEngine {
       this.wristWinnerTimer = Math.max(0, this.wristWinnerTimer - dt);
     }
 
-    const powerScale = (this.playerIsLava && this.mode === 'tag' ? 1.12 : 1.0) * this.armPower;
+    const powerScale =
+      (this.playerIsLava && (this.mode === 'tag' || this.mode === 'comp_tag') ? 1.12 : 1.0) *
+      this.armPower;
 
     if (this.isVrActive) {
       const leftData = this.sampleTrackedVrHand(
@@ -1250,6 +1523,9 @@ export class CanopyGameEngine {
         _rightVrPos,
       );
 
+      if (this.renderer.xr.isPresenting) {
+        this.renderer.xr.updateCamera(this.camera);
+      }
       const xrCam = this.renderer.xr.getCamera();
       xrCam.updateMatrixWorld(true);
       xrCam.getWorldPosition(_vrHeadWorldPos);
@@ -1258,8 +1534,12 @@ export class CanopyGameEngine {
       this.headPitch = THREE.MathUtils.clamp(_vrHeadEuler.x, -1.35, 1.35);
       this.headRoll = THREE.MathUtils.clamp(_vrHeadEuler.z, -0.85, 0.85);
 
-      this.camera.updateMatrixWorld(true);
-      _vrHeadPos.copy(this.camera.position);
+      this.playerRig.updateMatrixWorld(true);
+      _vrHeadPos.copy(_vrHeadWorldPos);
+      this.playerRig.worldToLocal(_vrHeadPos);
+      if (!Number.isFinite(_vrHeadPos.x) || _vrHeadPos.lengthSq() < 0.01) {
+        _vrHeadPos.set(0, 1.6, 0);
+      }
 
       const vrFrame: VrInputFrame = {
         headLocalPos: _vrHeadPos,
@@ -1274,7 +1554,10 @@ export class CanopyGameEngine {
       this.playerRig.rotation.set(0, this.locomotion.rigYaw, 0);
       this.playerRig.updateMatrixWorld(true);
 
-      // Re-query true world-space VR head pose synced with updated player locomotion
+      // Re-sync XR camera pose with stepped player rig
+      if (this.renderer.xr.isPresenting) {
+        this.renderer.xr.updateCamera(this.camera);
+      }
       xrCam.updateMatrixWorld(true);
       xrCam.getWorldPosition(_vrHeadWorldPos);
       xrCam.getWorldQuaternion(_vrHeadWorldQuat);
@@ -1289,8 +1572,7 @@ export class CanopyGameEngine {
 
       const menuBtn = leftData.faceSecondaryPressed || leftData.stickPressed;
       if (menuBtn && !this.prevVrMenuBtn) {
-        this.vrMenu.toggle(_vrHeadWorldPos, _vrHeadWorldQuat);
-        this.emitHud();
+        this.toggleVrMenu();
       }
       this.prevVrMenuBtn = menuBtn;
 
@@ -1308,80 +1590,75 @@ export class CanopyGameEngine {
       }
       this.prevVrResetBtn = resetBtn;
 
-      // Aim direction of right hand flashlight
-      _rightAimDir.set(0, 0, -1).transformDirection(rightData.rayController.matrixWorld).normalize();
+      // Press B on Right Controller to toggle AdMiN Stick mode (KICK / BAN)
+      const adminToggleBtn = rightData.faceSecondaryPressed;
+      if (adminToggleBtn && !this.prevVrAdminToggleBtn && this.isAdmin && this.playerBadge === 'admin') {
+        this.adminStickMode = this.adminStickMode === 'kick' ? 'ban' : 'kick';
+        soundEngine.playButtonClick(true);
+        this.setBanner(`AdMiN Stick Mode: ${this.adminStickMode.toUpperCase()}`);
+      }
+      this.prevVrAdminToggleBtn = adminToggleBtn;
+
+      // Aim direction & origin of right ray controller
+      rightData.rayController.updateMatrixWorld(true);
+      _rayMatrix.extractRotation(rightData.rayController.matrixWorld);
+      _rightRayOrigin.setFromMatrixPosition(rightData.rayController.matrixWorld);
+      _rightAimDir.set(0, 0, -1).applyMatrix4(_rayMatrix).normalize();
       this.rightHandDir.copy(_rightAimDir);
 
-      const rightTriggerJustPressed =
-        rightData.triggerPressed && !this.prevVrRightTrigger;
+      const rightTriggerJustPressed = rightData.triggerPressed && !this.prevVrRightTrigger;
       this.prevVrRightTrigger = rightData.triggerPressed;
 
-      if (this.vrMenu.open) {
-        // Keep the player's personal 3D menu following them across the map!
-        this.vrMenu.updateFollow(_vrHeadWorldPos, _vrHeadWorldQuat, dt);
-
-        const totalStars = this.mpConnected
-          ? 1 +
-            this.remotePlayers.getCount() +
-            (this.mode === 'tag' ? this.latestServerBots.length : 0)
-          : this.mode === 'shadow_hunt'
-            ? 1
-            : 1 + this.bots.bots.length;
-        const survivorsCount = this.mpConnected
-          ? this.mpRoster.filter((p) => !p.isLava).length +
-            (this.mode === 'tag' ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
-          : (this.playerIsLava ? 0 : 1) +
-            (this.mode === 'tag' ? this.bots.bots.filter((b) => !b.isLava).length : 0);
-
-        const starsOnline = 1 + this.remotePlayers.getCount();
-        const totalOnlinePlayers = this.mpConnected
-          ? Math.max(starsOnline, this.totalOnlinePlayers)
-          : 1;
-
-        this.vrMenu.updateInteraction(
+      if (this.startMenu.open) {
+        this.startMenu.updateInteraction(
           rightData.rayController,
           rightTriggerJustPressed,
-          {
-            vrUsername: this.vrUsername,
-            roomId: this.roomId,
-            mode: this.mode,
-            playerIsLava: this.playerIsLava,
-            survivorsCount,
-            totalStars,
-            starsOnline,
-            maxRoomPlayers: this.maxRoomPlayers,
-            totalOnlinePlayers,
-            roundTimeLeft: this.roundTimeLeft,
-            speed: this.locomotion.speed,
-            altitude: this.locomotion.altitude,
-            colorHex: this.playerColorHex,
-            muted: soundEngine.isMuted(),
-            micState: this.voiceChat.micState,
-            loudness: this.effectiveLoudness,
-            tooLoud: this.tooLoud,
-            flashlightOn: this.flashlightOn,
-            shirt: this.playerShirt,
-            badge: this.playerBadge,
-            betaBadge: this.playerBetaBadge,
-          },
-          {
-            onSelectColor: (hex) => this.setPlayerColor(hex),
-            onJoinRoom: (room) => this.joinRoom(room),
-            onToggleMode: () => this.setMode(this.mode === 'tag' ? 'shadow_hunt' : 'tag'),
-            onReturnToHub: () => this.resetPlayerPosition(),
-            onToggleMic: () => {
-              void this.toggleVoiceMic();
-            },
-            onToggleMute: () => {
-              this.syncSpeakerMuted(!soundEngine.isMuted());
-            },
-          },
+          this.buildMenuState(),
+          this.getMenuActions(),
         );
+      } else {
+        this.startMenu.updateInteraction(null, false, this.buildMenuState(), this.getMenuActions());
       }
 
-      // Check pressable in-world 3D buttons (BETA TESTER shirt & AdMiN badge)
+      const hitHouseBoard = this.houseBoard.handleRay(
+        _rightRayOrigin,
+        _rightAimDir,
+        rightTriggerJustPressed && !this.startMenu.open,
+        this.mpRoster,
+        this.isAdmin,
+        this.getBoardActions(),
+      );
+      if (hitHouseBoard) {
+        soundEngine.playButtonClick(true);
+        void rightData.sample.hapticActuator?.pulse(0.6, 45);
+      }
+
+      // AdMiN Stick targeting remote Stars when AdMiN badge is equipped
+      if (this.isAdmin && this.playerBadge === 'admin') {
+        const hitStar = this.remotePlayers.raycastTarget(_rightRayOrigin, _rightAimDir, 28);
+        this.adminStickTarget = hitStar ? { id: hitStar.id, name: hitStar.name } : null;
+        if (
+          rightTriggerJustPressed &&
+          !this.startMenu.open &&
+          !hitHouseBoard &&
+          this.adminStickTarget
+        ) {
+          this.adminActionPlayer(
+            this.adminStickTarget.id,
+            this.adminStickTarget.name,
+            this.adminStickMode,
+          );
+          soundEngine.playButtonClick(true);
+          void rightData.sample.hapticActuator?.pulse(0.9, 80);
+        }
+      } else {
+        this.adminStickTarget = null;
+      }
+
+      // Check pressable in-world 3D buttons (BETA TESTER shirt behind stump & Start Menu button)
       this.checkWorldButtonPresses(leftData.sample.hapticActuator, rightData.sample.hapticActuator);
     } else {
+      this.adminStickTarget = null;
       this.headPitch = 0;
       this.headRoll = 0;
       this.horrorFlashlight.intensity = this.mode === 'shadow_hunt' ? 0.65 : 0;
@@ -1405,8 +1682,8 @@ export class CanopyGameEngine {
       _vrHeadWorldPos.copy(this.camera.position);
       _vrHeadWorldQuat.copy(this.camera.quaternion);
 
-      if (this.vrMenu.open) {
-        this.vrMenu.updateFollow(_vrHeadWorldPos, _vrHeadWorldQuat, dt);
+      if (this.startMenu.open) {
+        this.startMenu.updateInteraction(null, false, this.buildMenuState(), this.getMenuActions());
       }
     }
 
@@ -1491,7 +1768,7 @@ export class CanopyGameEngine {
     }
 
     if (!this.mpConnected) {
-      if (this.mode === 'tag') {
+      if (this.mode === 'tag' || this.mode === 'comp_tag') {
         this.bots.update(
           dt,
           this.world,
@@ -1499,6 +1776,7 @@ export class CanopyGameEngine {
           this.playerIsLava,
           this.isVrActive && this.roundStatus === 'active',
           this.locomotion.speed,
+          this.mode === 'comp_tag',
         );
         if (this.isVrActive) {
           this.stepTagMode(dt);
@@ -1541,7 +1819,7 @@ export class CanopyGameEngine {
         }
       }
     } else {
-      if (this.mode === 'tag') {
+      if (this.mode === 'tag' || this.mode === 'comp_tag') {
         this.bots.syncServerBots(this.latestServerBots, dt);
       } else {
         this.bots.setVisible(false);
@@ -1568,21 +1846,22 @@ export class CanopyGameEngine {
       }
     }
 
-    // Update 3D Wrist Watch (Tag top-left timer, people left, & winner popup!) & Room Roster Scoreboard
+    // Update 3D Wrist Watch, Start House Player Board & Room Roster Scoreboard
     this.display3dAccum += dt;
     if (this.display3dAccum >= 0.12) {
       this.display3dAccum = 0;
       const alt = this.locomotion.altitude;
+      const isTagLike = this.mode === 'tag' || this.mode === 'comp_tag';
 
       const survivors = this.mpConnected
         ? this.mpRoster.filter((p) => !p.isLava).length +
-          (this.mode === 'tag' ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
+          (isTagLike ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
         : (this.playerIsLava ? 0 : 1) +
-          (this.mode === 'tag' ? this.bots.bots.filter((b) => !b.isLava).length : 0);
+          (isTagLike ? this.bots.bots.filter((b) => !b.isLava).length : 0);
       const total = this.mpConnected
         ? 1 +
           this.remotePlayers.getCount() +
-          (this.mode === 'tag' ? this.latestServerBots.length : 0)
+          (isTagLike ? this.latestServerBots.length : 0)
         : this.mode === 'shadow_hunt'
           ? 1
           : 1 + this.bots.bots.length;
@@ -1604,15 +1883,14 @@ export class CanopyGameEngine {
         },
       );
 
+      this.houseBoard.redrawIfDue(this.roomId, this.mpRoster, this.isAdmin);
+
       const starsOnline = 1 + this.remotePlayers.getCount();
       const totalOnlinePlayers = this.mpConnected
         ? Math.max(starsOnline, this.totalOnlinePlayers)
         : 1;
       const sec = Math.max(0, Math.floor(this.roundTimeLeft));
-      const timeStr =
-        this.mode === 'shadow_hunt'
-          ? 'NO TIMER'
-          : `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
+      const timeStr = `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
 
       const playersList = this.mpConnected
         ? this.mpRoster.map((p) => ({
@@ -1641,9 +1919,9 @@ export class CanopyGameEngine {
           this.mode === 'shadow_hunt'
             ? this.tooLoud
               ? 'WARNING: TOO LOUD! THE STALKER HEARS YOU!'
-              : `SURVIVORS ${survivors}/${total} · Hide In Rooms & Turn Light OFF [A]`
-            : `${survivors}/${total} LEFT · AI Max 10`,
-        hintLine: 'Left Menu (Y) = Menu · Right A = Flashlight · Left X = Spawn',
+              : `SURVIVORS ${survivors}/${total} · 3:00 Timer · Hide in Dark Rooms`
+            : `${survivors}/${total} LEFT · 2:30 Timer · Menu Button at Start`,
+        hintLine: 'Menu Button = RGB & Cosmetics · Start House = Report/Mute · [A] Light',
         playersList,
       });
     }
@@ -1656,7 +1934,6 @@ export class CanopyGameEngine {
   }
 
   private stepShadowHuntSoloReset(dt: number) {
-    // No countdown timer in Shadow Hunt — reset cleanly if the Stalker catches you
     if (this.roundStatus !== 'active') {
       this.roundResetDelay -= dt;
       if (this.roundResetDelay <= 0) {
@@ -1666,10 +1943,11 @@ export class CanopyGameEngine {
   }
 
   private stepTagMode(dt: number) {
+    const activeTagMode: GameMode = this.mode === 'comp_tag' ? 'comp_tag' : 'tag';
     if (this.roundStatus !== 'active') {
       this.roundResetDelay -= dt;
       if (this.roundResetDelay <= 0) {
-        this.startRound('tag');
+        this.startRound(activeTagMode);
       }
       return;
     }
@@ -1745,7 +2023,7 @@ export class CanopyGameEngine {
       soundEngine.playVictory();
       this.setBanner(
         winners.length > 0
-          ? `Survived 2:00 Timer: ${winners.join(', ')}!`
+          ? `Survived 2:30 Timer: ${winners.join(', ')}!`
           : 'Survivors won the round!',
       );
     }
@@ -1753,18 +2031,19 @@ export class CanopyGameEngine {
 
   private emitHud() {
     const altitude = this.locomotion.altitude;
+    const isTagLike = this.mode === 'tag' || this.mode === 'comp_tag';
     const totalGorillas = this.mpConnected
       ? 1 +
         (this.remotePlayers ? this.remotePlayers.getCount() : 0) +
-        (this.mode === 'tag' ? this.latestServerBots.length : 0)
+        (isTagLike ? this.latestServerBots.length : 0)
       : this.mode === 'shadow_hunt'
         ? 1
         : 1 + this.bots.bots.length;
     const survivorsCount = this.mpConnected
       ? this.mpRoster.filter((p) => !p.isLava).length +
-        (this.mode === 'tag' ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
+        (isTagLike ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
       : (this.playerIsLava ? 0 : 1) +
-        (this.mode === 'tag' ? this.bots.bots.filter((b) => !b.isLava).length : 0);
+        (isTagLike ? this.bots.bots.filter((b) => !b.isLava).length : 0);
 
     const vrControllersActive =
       (this.trackedLeftHand ? 1 : 0) + (this.trackedRightHand ? 1 : 0);
@@ -1780,7 +2059,7 @@ export class CanopyGameEngine {
       isVrActive: this.isVrActive,
       vrSupported: this.vrSupported,
       vrControllersActive,
-      vrMenuOpen: this.vrMenu ? this.vrMenu.open : false,
+      vrMenuOpen: this.startMenu ? this.startMenu.open : false,
       locomotionStyle: this.locomotionStyle,
       mode: this.mode,
       playerIsLava: this.playerIsLava,
@@ -1793,6 +2072,8 @@ export class CanopyGameEngine {
       lastEventText: this.lastEventText,
       roomId: this.roomId,
       vrUsername: this.vrUsername,
+      vrUsernameLocked: this.vrUsernameLocked,
+      playerColorHex: this.playerColorHex,
       mpConnected: this.mpConnected,
       mpRemoteCount: this.remotePlayers ? this.remotePlayers.getCount() : 0,
       totalOnlinePlayers: this.mpConnected
@@ -1807,8 +2088,11 @@ export class CanopyGameEngine {
       flashlightOn: this.flashlightOn,
       horrorMonsterAlert: monsterAlert,
       shirt: this.playerShirt,
+      shirtUnlocked: this.shirtUnlocked,
       badge: this.playerBadge,
       betaBadge: this.playerBetaBadge,
+      adminStickMode: this.adminStickMode,
+      adminStickTargetName: this.adminStickTarget?.name ?? null,
       isAdmin: this.isAdmin,
       adminClaimed: this.adminClaimed,
       isBetaUnlocked: this.isBetaUnlocked,
@@ -1825,7 +2109,8 @@ export class CanopyGameEngine {
     this.voiceChat?.dispose();
     this.multiplayer?.dispose();
     this.remotePlayers?.clearAll();
-    this.vrMenu?.dispose();
+    this.startMenu?.dispose();
+    this.houseBoard?.dispose();
 
     window.removeEventListener('resize', this.handleResizeBound);
 

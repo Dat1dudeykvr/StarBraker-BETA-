@@ -3,7 +3,7 @@ import { soundEngine } from './audio';
 import { LocomotionStyle, SurfaceType } from './types';
 import { CanopyWorld } from './world';
 
-const VEL_HISTORY_LEN = 5;
+const VEL_HISTORY_LEN = 4;
 
 export interface HandState {
   planted: boolean;
@@ -65,13 +65,13 @@ const HAND_RADIUS = 0.155;
 const DESKTOP_REACH = 2.35;
 const MAX_SPEED = 20.0;
 const MAX_ALTITUDE = 50.0;
-const MAX_ARM_TETHER = 1.55;
-const VR_ARM_LENGTH_SCALE = 1.38;
+const MAX_ARM_TETHER = 1.68;
+const VR_ARM_LENGTH_SCALE = 1.46;
 const VR_SHOULDER_DROP = 0.22;
-const VR_JUMP_MULTIPLIER = 1.08;
-const VR_MAX_LAUNCH_SPEED = 14.8;
-const TORSO_BELOW_EYE = 0.44;
-const TORSO_BEHIND_EYE = 0.24;
+const VR_JUMP_MULTIPLIER = 1.1;
+const VR_MAX_LAUNCH_SPEED = 15.2;
+const TORSO_BELOW_EYE = 0.50;
+const TORSO_BEHIND_EYE = 0.27;
 
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();
@@ -478,7 +478,7 @@ export class GorillaLocomotion {
           hand.prevVrLocalPos.copy(_vrScaledLocal);
           for (const v of hand.vrVelHistory) v.set(0, 0, 0);
         } else {
-          hand.smoothedVrLocalPos.lerp(_vrScaledLocal, 0.78);
+          hand.smoothedVrLocalPos.lerp(_vrScaledLocal, 0.88);
         }
       }
 
@@ -596,7 +596,7 @@ export class GorillaLocomotion {
       this.velocity.multiplyScalar(MAX_SPEED / spd);
     }
 
-    const subSteps = 2;
+    const subSteps = 4;
     const subDt = dt / subSteps;
     this.grounded = false;
 

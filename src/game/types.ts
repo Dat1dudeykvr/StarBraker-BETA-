@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-export type GameMode = 'tag' | 'shadow_hunt';
+export type GameMode = 'tag' | 'comp_tag' | 'shadow_hunt';
 
 export type CameraViewMode = 'first_person' | 'third_person';
 
@@ -57,6 +57,20 @@ export const GORILLA_COLORS: StarColorOption[] = [
   { id: 'ochre', name: 'Amber Star', hex: 0xb86532, css: '#b86532' },
   { id: 'frost', name: 'Cloud Star', hex: 0xc8d2dc, css: '#c8d2dc' },
 ];
+
+export function rgb10ToHex(r10: number, g10: number, b10: number): number {
+  const clamp = (v: number) => Math.max(1, Math.min(10, Math.round(v)));
+  const toByte = (v: number) => Math.round(((clamp(v) - 1) / 9) * 255);
+  return (toByte(r10) << 16) | (toByte(g10) << 8) | toByte(b10);
+}
+
+export function hexToRgb10(hex: number): { r: number; g: number; b: number } {
+  const rByte = (hex >> 16) & 0xff;
+  const gByte = (hex >> 8) & 0xff;
+  const bByte = hex & 0xff;
+  const to10 = (byte: number) => Math.max(1, Math.min(10, Math.round((byte / 255) * 9) + 1));
+  return { r: to10(rByte), g: to10(gByte), b: to10(bByte) };
+}
 
 export type VoiceMicState = 'off' | 'active' | 'muted' | 'denied';
 
@@ -120,6 +134,8 @@ export interface HudSnapshot {
   lastEventText: string | null;
   roomId: string;
   vrUsername: string;
+  vrUsernameLocked: boolean;
+  playerColorHex: number;
   mpConnected: boolean;
   mpRemoteCount: number;
   totalOnlinePlayers: number;
@@ -130,6 +146,7 @@ export interface HudSnapshot {
     isSelf: boolean;
     micEnabled: boolean;
     speaking: boolean;
+    mutedBySelf: boolean;
     shirt: StarShirt;
     badge: StarBadge;
     betaBadge: boolean;
@@ -142,8 +159,11 @@ export interface HudSnapshot {
   flashlightOn: boolean;
   horrorMonsterAlert: boolean;
   shirt: StarShirt;
+  shirtUnlocked: boolean;
   badge: StarBadge;
   betaBadge: boolean;
+  adminStickMode: 'kick' | 'ban';
+  adminStickTargetName: string | null;
   isAdmin: boolean;
   adminClaimed: boolean;
   isBetaUnlocked: boolean;

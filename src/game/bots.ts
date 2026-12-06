@@ -101,9 +101,23 @@ function linkHallwayNodes(a: number, b: number) {
   }
   for (const room of HIDING_ROOMS) {
     const roomIdx = addHallwayNode(room.cx, room.cz);
+    const aisleW = addHallwayNode(room.cx - 9.5, room.cz);
+    const aisleE = addHallwayNode(room.cx + 9.5, room.cz);
+    const aisleS = addHallwayNode(room.cx, room.cz + 13.5);
+    const aisleN = addHallwayNode(room.cx, room.cz - 13.5);
+    linkHallwayNodes(aisleW, aisleS);
+    linkHallwayNodes(aisleS, aisleE);
+    linkHallwayNodes(aisleE, aisleN);
+    linkHallwayNodes(aisleN, aisleW);
+    linkHallwayNodes(roomIdx, aisleW);
+    linkHallwayNodes(roomIdx, aisleE);
     for (const d of room.doors) {
       const doorIdx = addHallwayNode(d.x, d.z);
       linkHallwayNodes(roomIdx, doorIdx);
+      if (d.x < room.cx) linkHallwayNodes(aisleW, doorIdx);
+      if (d.x > room.cx) linkHallwayNodes(aisleE, doorIdx);
+      if (d.z > room.cz) linkHallwayNodes(aisleS, doorIdx);
+      if (d.z < room.cz) linkHallwayNodes(aisleN, doorIdx);
       for (let i = 0; i < 20; i++) {
         const g = HALLWAY_NODES[i];
         const sameX = Math.abs(g.x - d.x) < 0.2 && Math.abs(g.z - d.z) <= 21;
@@ -195,6 +209,8 @@ const SHADOW_WALL_AABBS: ShadowAabb[] = (() => {
       pushRect(cx + 6.5, cz + 10.2, 4.8, 1.4);
       pushRect(cx - 7.5, cz + 8.5, 2.4, 2.4);
       pushRect(cx + 7.2, cz - 8.5, 2.2, 2.2);
+      pushRect(cx - 1.5, cz + 3.5, 5.2, 0.8);
+      pushRect(cx + 3.5, cz - 1.5, 0.8, 5.2);
       pushRect(cx - 4.2, cz - 2.5, 1.5, 1.5);
       pushRect(cx + 4.2, cz + 2.5, 1.5, 1.5);
     }
@@ -294,7 +310,7 @@ function resolveCircleAgainstShadowWalls(pos: THREE.Vector3, radius: number): bo
 }
 
 function nextHallwayStep(fromPos: THREE.Vector3, goalPos: THREE.Vector3): THREE.Vector3 {
-  if (!segmentBlockedByShadowWall(fromPos.x, fromPos.z, goalPos.x, goalPos.z, 0.52)) {
+  if (!segmentBlockedByShadowWall(fromPos.x, fromPos.z, goalPos.x, goalPos.z, 0.68)) {
     return goalPos;
   }
 
@@ -314,7 +330,7 @@ function nextHallwayStep(fromPos: THREE.Vector3, goalPos: THREE.Vector3): THREE.
       minAnyS = ds;
       fallbackS = i;
     }
-    if (ds < minVisS && !segmentBlockedByShadowWall(fromPos.x, fromPos.z, node.x, node.z, 0.36)) {
+    if (ds < minVisS && !segmentBlockedByShadowWall(fromPos.x, fromPos.z, node.x, node.z, 0.48)) {
       minVisS = ds;
       startNode = i;
     }
@@ -324,7 +340,7 @@ function nextHallwayStep(fromPos: THREE.Vector3, goalPos: THREE.Vector3): THREE.
       minAnyG = dg;
       fallbackG = i;
     }
-    if (dg < minVisG && !segmentBlockedByShadowWall(goalPos.x, goalPos.z, node.x, node.z, 0.36)) {
+    if (dg < minVisG && !segmentBlockedByShadowWall(goalPos.x, goalPos.z, node.x, node.z, 0.48)) {
       minVisG = dg;
       goalNode = i;
     }
@@ -799,15 +815,26 @@ export class BotManager {
     this.monsterRoarCooldown = Math.max(0, this.monsterRoarCooldown - clampedDt);
     this.monsterHopTimer -= clampedDt;
 
-    // Un-stucking force if monster gets stuck against walls or corners
+    // Smart un-stucking: snap toward nearest unobstructed hallway/aisle node instead of blind jitter
     this.monsterStuckCheckTimer += clampedDt;
-    if (this.monsterStuckCheckTimer >= 0.6) {
+    if (this.monsterStuckCheckTimer >= 0.45) {
       this.monsterStuckCheckTimer = 0;
-      if (this.monsterPos.distanceToSquared(this.monsterLastPos) < 0.2) {
-        this.monsterPatrolIndex = (this.monsterPatrolIndex + 1) % HALLWAY_NODES.length;
-        this.monsterPos.x += (Math.random() - 0.5) * 4.0;
-        this.monsterPos.z += (Math.random() - 0.5) * 4.0;
-        this.monsterVel.set(0, 4.0, 0);
+      if (this.monsterPos.distanceToSquared(this.monsterLastPos) < 0.25) {
+        let bestIdx = 0;
+        let bestD = Infinity;
+        for (let i = 0; i < HALLWAY_NODES.length; i++) {
+          const n = HALLWAY_NODES[i];
+          const d = this.monsterPos.distanceToSquared(n);
+          if (d < bestD && !segmentBlockedByShadowWall(this.monsterPos.x, this.monsterPos.z, n.x, n.z, 0.3)) {
+            bestD = d;
+            bestIdx = i;
+          }
+        }
+        const safeNode = HALLWAY_NODES[bestIdx];
+        this.monsterPos.x = THREE.MathUtils.lerp(this.monsterPos.x, safeNode.x, 0.45);
+        this.monsterPos.z = THREE.MathUtils.lerp(this.monsterPos.z, safeNode.z, 0.45);
+        this.monsterPatrolIndex = (bestIdx + 1) % HALLWAY_NODES.length;
+        this.monsterVel.set(0, 2.5, 0);
       }
       this.monsterLastPos.copy(this.monsterPos);
     }
@@ -1018,12 +1045,13 @@ export class BotManager {
     playerIsLava: boolean,
     tagActive: boolean,
     playerSpeed = 0,
+    isCompTag = false,
   ) {
     if (!this.visible) return;
     const clampedDt = Math.min(dt, 0.045);
     const perches = world.aiPerches;
-    // AI Stars move at normal 1.0x player speed
-    const tagAiSpeed = Math.max(6.2, Math.min(9.5, playerSpeed));
+    // AI Stars move at normal 1.0x player speed (1.12x in Comp Tag!)
+    const tagAiSpeed = Math.max(6.2, Math.min(9.8, playerSpeed)) * (isCompTag ? 1.12 : 1.0);
 
     // Adaptive AI Learning: track player velocity, favorite perches & juke tendencies
     if (clampedDt > 0.001) {
@@ -1333,11 +1361,16 @@ export class BotManager {
           bot.stuckTimer += 0.4;
           if (bot.stuckTimer >= 0.4) {
             bot.vel.y = 8.4;
-            bot.yaw += (i % 2 === 0 ? 1 : -1) * 0.95;
+            bot.yaw += (i % 2 === 0 ? 1 : -1) * 1.15;
             _fwd.set(-Math.sin(bot.yaw), 0, -Math.cos(bot.yaw));
-            bot.vel.x = _fwd.x * 6.4;
-            bot.vel.z = _fwd.z * 6.4;
-            bot.stuckTimer = 0;
+            bot.vel.x = _fwd.x * 6.8;
+            bot.vel.z = _fwd.z * 6.8;
+            if (bot.stuckTimer >= 1.2 && perches.length > 0) {
+              const escapePerch = perches[(bot.perchIndex + 3) % perches.length];
+              bot.pos.set(escapePerch.x, escapePerch.y + 0.6, escapePerch.z);
+              bot.vel.set(0, 1.5, 0);
+              bot.stuckTimer = 0;
+            }
             bot.perchTimer = 0;
           }
         } else {
