@@ -457,7 +457,7 @@ export class CanopyGameEngine {
     this.scene.add(this.rimLight);
 
     // Camera, Player Rig & Horror Headlamp
-    this.camera = new THREE.PerspectiveCamera(75, width / height, 0.08, 340);
+    this.camera = new THREE.PerspectiveCamera(75, width / height, 0.05, 340);
     this.horrorFlashlight = new THREE.PointLight(0xeef2ff, 0, 22, 1.6);
     this.camera.add(this.horrorFlashlight);
 
@@ -1343,12 +1343,23 @@ export class CanopyGameEngine {
       stickX = gp.axes[2] ?? gp.axes[0] ?? 0;
     }
 
-    // Physical Grip space matches actual Quest controller hand position (not aim tip!)
-    outPos.copy(gripController.position);
+    // Physical Grip space matches actual Quest controller hand position; fall back to ray space if grip pose unavailable
+    const hasGripPose =
+      gripController.position.lengthSq() > 0.0004 && Number.isFinite(gripController.position.x);
+    const hasRayPose =
+      rayController.position.lengthSq() > 0.0004 && Number.isFinite(rayController.position.x);
+    if (hasGripPose) {
+      outPos.copy(gripController.position);
+    } else if (hasRayPose) {
+      outPos.copy(rayController.position);
+    } else {
+      outPos.set(0, 0, 0);
+    }
+
     return {
       rayController,
       sample: {
-        active: Boolean(tracked) || gripController.position.lengthSq() > 0.0001,
+        active: hasGripPose || hasRayPose,
         localPos: outPos,
         gripping,
         hapticActuator,
@@ -1523,27 +1534,29 @@ export class CanopyGameEngine {
         _rightVrPos,
       );
 
-      if (this.renderer.xr.isPresenting) {
-        this.renderer.xr.updateCamera(this.camera);
-      }
+      // Read HMD pose directly in local-floor rig space from xrCam (cyclopean midpoint when stereo)
+      // IMPORTANT: Never call xrCam.updateMatrixWorld(true)! xrCam.parent is null, so calling it
+      // overwrites xrCam.matrixWorld with local-floor coordinates and erases playerRig.matrixWorld.
       const xrCam = this.renderer.xr.getCamera();
-      xrCam.updateMatrixWorld(true);
-      xrCam.getWorldPosition(_vrHeadWorldPos);
-      xrCam.getWorldQuaternion(_vrHeadWorldQuat);
-      _vrHeadEuler.setFromQuaternion(_vrHeadWorldQuat, 'YXZ');
+      if (xrCam.cameras && xrCam.cameras.length >= 2) {
+        _vrHeadPos
+          .copy(xrCam.cameras[0].position)
+          .add(xrCam.cameras[1].position)
+          .multiplyScalar(0.5);
+      } else {
+        _vrHeadPos.copy(xrCam.position);
+      }
+      if (!Number.isFinite(_vrHeadPos.x) || _vrHeadPos.lengthSq() < 0.0025) {
+        _vrHeadPos.set(0, 1.55, 0);
+      }
+
+      _vrHeadEuler.setFromQuaternion(xrCam.quaternion, 'YXZ');
       this.headPitch = THREE.MathUtils.clamp(_vrHeadEuler.x, -1.35, 1.35);
       this.headRoll = THREE.MathUtils.clamp(_vrHeadEuler.z, -0.85, 0.85);
 
-      this.playerRig.updateMatrixWorld(true);
-      _vrHeadPos.copy(_vrHeadWorldPos);
-      this.playerRig.worldToLocal(_vrHeadPos);
-      if (!Number.isFinite(_vrHeadPos.x) || _vrHeadPos.lengthSq() < 0.01) {
-        _vrHeadPos.set(0, 1.6, 0);
-      }
-
       const vrFrame: VrInputFrame = {
         headLocalPos: _vrHeadPos,
-        headLocalYaw: _vrHeadEuler.y - this.locomotion.rigYaw,
+        headLocalYaw: _vrHeadEuler.y,
         left: leftData.sample,
         right: rightData.sample,
         turnStickX: rightData.stickX,
@@ -1554,17 +1567,18 @@ export class CanopyGameEngine {
       this.playerRig.rotation.set(0, this.locomotion.rigYaw, 0);
       this.playerRig.updateMatrixWorld(true);
 
-      // Re-sync XR camera pose with stepped player rig
+      // Re-sync XR camera matrixWorld with stepped playerRig (without overwriting xrCam.matrixWorld)
       if (this.renderer.xr.isPresenting) {
         this.renderer.xr.updateCamera(this.camera);
       }
-      xrCam.updateMatrixWorld(true);
-      xrCam.getWorldPosition(_vrHeadWorldPos);
-      xrCam.getWorldQuaternion(_vrHeadWorldQuat);
-      if (_vrHeadWorldPos.lengthSq() < 0.1 || !Number.isFinite(_vrHeadWorldPos.x)) {
+
+      _vrHeadWorldPos.copy(_vrHeadPos).applyMatrix4(this.playerRig.matrixWorld);
+      _tmpQuat.setFromAxisAngle(_up, this.locomotion.rigYaw);
+      _vrHeadWorldQuat.copy(_tmpQuat).multiply(xrCam.quaternion);
+      if (_vrHeadWorldPos.lengthSq() < 0.05 || !Number.isFinite(_vrHeadWorldPos.x)) {
         _vrHeadWorldPos.set(
           this.locomotion.bodyPos.x,
-          this.locomotion.bodyPos.y + 0.42,
+          this.locomotion.bodyPos.y + 0.48,
           this.locomotion.bodyPos.z,
         );
         _vrHeadWorldQuat.setFromAxisAngle(_up, this.locomotion.headYaw);

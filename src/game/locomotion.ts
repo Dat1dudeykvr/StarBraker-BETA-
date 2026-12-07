@@ -65,13 +65,13 @@ const HAND_RADIUS = 0.155;
 const DESKTOP_REACH = 2.35;
 const MAX_SPEED = 20.0;
 const MAX_ALTITUDE = 50.0;
-const MAX_ARM_TETHER = 1.68;
-const VR_ARM_LENGTH_SCALE = 1.46;
-const VR_SHOULDER_DROP = 0.22;
+const MAX_ARM_TETHER = 1.12;
+const VR_ARM_LENGTH_SCALE = 1.18;
+const VR_SHOULDER_DROP = 0.20;
 const VR_JUMP_MULTIPLIER = 1.1;
 const VR_MAX_LAUNCH_SPEED = 15.2;
-const TORSO_BELOW_EYE = 0.50;
-const TORSO_BEHIND_EYE = 0.27;
+const TORSO_BELOW_EYE = 0.48;
+const TORSO_BEHIND_EYE = 0.24;
 
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();
@@ -451,18 +451,33 @@ export class GorillaLocomotion {
       key: 'left' | 'right',
     ) => {
       hand.cooldown = Math.max(0, hand.cooldown - clampedDt);
-      if (!sample.active) {
+      if (!sample.active || !Number.isFinite(sample.localPos.x)) {
         hand.planted = false;
         hand.inReach = false;
         this.hasPrevVrSample[key] = false;
+        const sideSign = key === 'left' ? -1 : 1;
+        const cosY = Math.cos(this.headYaw);
+        const sinY = Math.sin(this.headYaw);
+        hand.worldPos.set(
+          this.bodyPos.x + cosY * (sideSign * 0.36) - sinY * 0.32,
+          this.bodyPos.y - 0.14,
+          this.bodyPos.z - sinY * (sideSign * 0.36) - cosY * 0.32,
+        );
         return;
       }
 
-      // Scale physical hand offset from shoulder so virtual Star arms reach comfortably to the ground
+      // Scale physical hand offset from shoulder so virtual Star arms reach the floor comfortably without stretching past arm IK
+      const dx = (sample.localPos.x - vrInput.headLocalPos.x) * VR_ARM_LENGTH_SCALE;
+      const dy = (sample.localPos.y - shoulderLocalY) * VR_ARM_LENGTH_SCALE;
+      const dz = (sample.localPos.z - vrInput.headLocalPos.z) * VR_ARM_LENGTH_SCALE;
+      const scaledDist = Math.hypot(dx, dy, dz);
+      const maxArmSpan = 1.00;
+      const spanScale = scaledDist > maxArmSpan ? maxArmSpan / scaledDist : 1.0;
+
       _vrScaledLocal.set(
-        vrInput.headLocalPos.x + (sample.localPos.x - vrInput.headLocalPos.x) * VR_ARM_LENGTH_SCALE,
-        shoulderLocalY + (sample.localPos.y - shoulderLocalY) * VR_ARM_LENGTH_SCALE,
-        vrInput.headLocalPos.z + (sample.localPos.z - vrInput.headLocalPos.z) * VR_ARM_LENGTH_SCALE,
+        vrInput.headLocalPos.x + dx * spanScale,
+        shoulderLocalY + dy * spanScale,
+        vrInput.headLocalPos.z + dz * spanScale,
       );
 
       if (!this.hasPrevVrSample[key]) {
