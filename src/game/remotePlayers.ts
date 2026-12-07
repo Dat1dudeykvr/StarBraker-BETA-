@@ -7,15 +7,26 @@ import {
   setGorillaAppearance,
   setGorillaCosmetics,
 } from './gorillaRig';
-import { RemotePlayerSnapshot, StarBadge, StarShirt } from './types';
+import { GameMode, RemotePlayerSnapshot, StarBadge, StarShirt } from './types';
+import { CanopyWorld } from './world';
+
+export interface ShadowMonsterVisionCtx {
+  active: boolean;
+  eyePos: THREE.Vector3;
+  world: CanopyWorld;
+}
 
 interface RemoteStarAvatar {
   id: string;
   name: string;
   colorHex: number;
   isLava: boolean;
+  caught: boolean;
+  horrorMode: boolean;
   micEnabled: boolean;
   speaking: boolean;
+  loudness: number;
+  noiseRevealTimer: number;
   localSpeaking: boolean;
   shirt: StarShirt;
   badge: StarBadge;
@@ -25,6 +36,14 @@ interface RemoteStarAvatar {
   labelCanvas: HTMLCanvasElement;
   labelCtx: CanvasRenderingContext2D;
   labelTex: THREE.CanvasTexture;
+  noiseBeaconGroup: THREE.Group;
+  noiseBeaconCore: THREE.Mesh;
+  noiseBeaconRing: THREE.Mesh;
+  noiseBeaconSprite: THREE.Sprite;
+  noiseBeaconTex: THREE.CanvasTexture;
+  lightBeaconGroup: THREE.Group;
+  lightBeaconSprite: THREE.Sprite;
+  lightBeaconTex: THREE.CanvasTexture;
   currentPos: THREE.Vector3;
   targetPos: THREE.Vector3;
   currentYaw: number;
@@ -42,14 +61,53 @@ interface RemoteStarAvatar {
   flashlightOn: boolean;
 }
 
+const _sightOrigin = new THREE.Vector3();
+const _sightTarget = new THREE.Vector3();
+const _sightDir = new THREE.Vector3();
+const _sightHitPt = new THREE.Vector3();
+const _sightHitNorm = new THREE.Vector3();
+
+function buildBeaconTextTexture(text: string, fg: string, bg: string, border: string): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 64;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = bg;
+  ctx.fillRect(8, 10, 240, 44);
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 4;
+  ctx.strokeRect(8, 10, 240, 44);
+  ctx.fillStyle = fg;
+  ctx.font = 'bold 24px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, 128, 32);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export class RemotePlayerManager {
   private scene: THREE.Scene;
   private furTexture?: THREE.Texture;
   private avatars = new Map<string, RemoteStarAvatar>();
+  private activeMode: GameMode = 'tag';
 
   constructor(scene: THREE.Scene, furTexture?: THREE.Texture) {
     this.scene = scene;
     this.furTexture = furTexture;
+  }
+
+  public setMode(mode: GameMode) {
+    if (this.activeMode === mode) return;
+    this.activeMode = mode;
+    const isHorror = mode === 'shadow_hunt';
+    for (const avatar of this.avatars.values()) {
+      avatar.horrorMode = isHorror;
+      setGorillaAppearance(avatar.rig, avatar.colorHex, avatar.isLava, isHorror);
+      this.drawLabel(avatar);
+    }
   }
 
   public getCount(): number {
@@ -103,6 +161,9 @@ export class RemotePlayerManager {
     const nextShirt: StarShirt = snapshot.shirt === 'beta_tester' ? 'beta_tester' : null;
     const nextBadge: StarBadge = snapshot.badge === 'admin' ? 'admin' : null;
     const nextBetaBadge = Boolean(snapshot.betaBadge);
+    const nextCaught = Boolean(snapshot.caught);
+    const nextLoudness = typeof snapshot.loudness === 'number' ? snapshot.loudness : 0;
+    const isHorror = this.activeMode === 'shadow_hunt';
 
     let avatar = this.avatars.get(snapshot.id);
     if (!avatar) {
@@ -130,13 +191,107 @@ export class RemotePlayerManager {
       labelSprite.scale.set(1.65, 0.42, 1);
       rig.root.add(labelSprite);
 
+      // Through-wall Noise Reveal Beacon (Monster sees loud survivors through walls)
+      const noiseBeaconGroup = new THREE.Group();
+      noiseBeaconGroup.visible = false;
+      const noiseBeaconCore = new THREE.Mesh(
+        new THREE.SphereGeometry(0.42, 14, 10),
+        new THREE.MeshBasicMaterial({
+          color: 0xff2222,
+          transparent: true,
+          opacity: 0.72,
+          depthTest: false,
+          depthWrite: false,
+          fog: false,
+        }),
+      );
+      noiseBeaconCore.renderOrder = 998;
+      noiseBeaconGroup.add(noiseBeaconCore);
+
+      const noiseBeaconRing = new THREE.Mesh(
+        new THREE.RingGeometry(0.55, 0.74, 24),
+        new THREE.MeshBasicMaterial({
+          color: 0xff6b6b,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.85,
+          depthTest: false,
+          depthWrite: false,
+          fog: false,
+        }),
+      );
+      noiseBeaconRing.rotation.x = -Math.PI * 0.5;
+      noiseBeaconRing.renderOrder = 998;
+      noiseBeaconGroup.add(noiseBeaconRing);
+
+      const noiseBeaconTex = buildBeaconTextTexture(
+        'NOISE DETECTED',
+        '#fee2e2',
+        'rgba(127, 29, 29, 0.9)',
+        '#ef4444',
+      );
+      const noiseBeaconSprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: noiseBeaconTex,
+          transparent: true,
+          depthTest: false,
+          depthWrite: false,
+          fog: false,
+        }),
+      );
+      noiseBeaconSprite.position.set(0, 1.1, 0);
+      noiseBeaconSprite.scale.set(1.9, 0.48, 1);
+      noiseBeaconSprite.renderOrder = 999;
+      noiseBeaconGroup.add(noiseBeaconSprite);
+      this.scene.add(noiseBeaconGroup);
+
+      // Flashlight Reveal Beacon (Monster sees survivors whose light is ON beyond 5m fog)
+      const lightBeaconGroup = new THREE.Group();
+      lightBeaconGroup.visible = false;
+      const lightCore = new THREE.Mesh(
+        new THREE.SphereGeometry(0.58, 14, 10),
+        new THREE.MeshBasicMaterial({
+          color: 0xfef3c7,
+          transparent: true,
+          opacity: 0.52,
+          depthWrite: false,
+          fog: false,
+        }),
+      );
+      lightCore.renderOrder = 950;
+      lightBeaconGroup.add(lightCore);
+
+      const lightBeaconTex = buildBeaconTextTexture(
+        'LIGHT VISIBLE',
+        '#fef9c3',
+        'rgba(113, 63, 18, 0.86)',
+        '#facc15',
+      );
+      const lightBeaconSprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: lightBeaconTex,
+          transparent: true,
+          depthWrite: false,
+          fog: false,
+        }),
+      );
+      lightBeaconSprite.position.set(0, 1.15, 0);
+      lightBeaconSprite.scale.set(1.75, 0.44, 1);
+      lightBeaconSprite.renderOrder = 951;
+      lightBeaconGroup.add(lightBeaconSprite);
+      this.scene.add(lightBeaconGroup);
+
       avatar = {
         id: snapshot.id,
         name: snapshot.name,
         colorHex: snapshot.colorHex,
         isLava: snapshot.isLava,
+        caught: nextCaught,
+        horrorMode: isHorror,
         micEnabled: Boolean(snapshot.micEnabled),
         speaking: Boolean(snapshot.speaking),
+        loudness: nextLoudness,
+        noiseRevealTimer: nextLoudness >= 0.3 ? 1.8 : 0,
         localSpeaking: false,
         shirt: nextShirt,
         badge: nextBadge,
@@ -146,6 +301,14 @@ export class RemotePlayerManager {
         labelCanvas,
         labelCtx,
         labelTex,
+        noiseBeaconGroup,
+        noiseBeaconCore,
+        noiseBeaconRing,
+        noiseBeaconSprite,
+        noiseBeaconTex,
+        lightBeaconGroup,
+        lightBeaconSprite,
+        lightBeaconTex,
         currentPos: new THREE.Vector3(snapshot.pos.x, snapshot.pos.y, snapshot.pos.z),
         targetPos: new THREE.Vector3(snapshot.pos.x, snapshot.pos.y, snapshot.pos.z),
         currentYaw: snapshot.yaw,
@@ -188,14 +351,16 @@ export class RemotePlayerManager {
       };
 
       this.drawLabel(avatar);
-      setGorillaAppearance(avatar.rig, avatar.colorHex, avatar.isLava);
+      setGorillaAppearance(avatar.rig, avatar.colorHex, avatar.isLava, isHorror);
       setGorillaCosmetics(avatar.rig, avatar.shirt, avatar.badge, avatar.betaBadge);
       this.avatars.set(snapshot.id, avatar);
       return;
     }
 
     const appearanceChanged =
-      avatar.colorHex !== snapshot.colorHex || avatar.isLava !== snapshot.isLava;
+      avatar.colorHex !== snapshot.colorHex ||
+      avatar.isLava !== snapshot.isLava ||
+      avatar.horrorMode !== isHorror;
     const cosmeticsChanged =
       avatar.shirt !== nextShirt || avatar.badge !== nextBadge || avatar.betaBadge !== nextBetaBadge;
     const nextMic = Boolean(snapshot.micEnabled);
@@ -203,6 +368,8 @@ export class RemotePlayerManager {
     const labelChanged =
       avatar.name !== snapshot.name ||
       avatar.isLava !== snapshot.isLava ||
+      avatar.caught !== nextCaught ||
+      avatar.horrorMode !== isHorror ||
       avatar.micEnabled !== nextMic ||
       avatar.speaking !== nextSpeaking ||
       avatar.badge !== nextBadge ||
@@ -211,8 +378,14 @@ export class RemotePlayerManager {
     avatar.name = snapshot.name;
     avatar.colorHex = snapshot.colorHex;
     avatar.isLava = snapshot.isLava;
+    avatar.caught = nextCaught;
+    avatar.horrorMode = isHorror;
     avatar.micEnabled = nextMic;
     avatar.speaking = nextSpeaking;
+    avatar.loudness = nextLoudness;
+    if (nextLoudness >= 0.3 && !nextCaught) {
+      avatar.noiseRevealTimer = 2.0;
+    }
     avatar.shirt = nextShirt;
     avatar.badge = nextBadge;
     avatar.betaBadge = nextBetaBadge;
@@ -235,7 +408,7 @@ export class RemotePlayerManager {
     avatar.flashlightOn = Boolean(snapshot.flashlightOn);
 
     if (appearanceChanged) {
-      setGorillaAppearance(avatar.rig, avatar.colorHex, avatar.isLava);
+      setGorillaAppearance(avatar.rig, avatar.colorHex, avatar.isLava, isHorror);
     }
     if (cosmeticsChanged) {
       setGorillaCosmetics(avatar.rig, avatar.shirt, avatar.badge, avatar.betaBadge);
@@ -250,7 +423,13 @@ export class RemotePlayerManager {
     ctx.clearRect(0, 0, 256, 64);
 
     const isTalking = avatar.localSpeaking || avatar.speaking;
-    ctx.fillStyle = avatar.isLava ? 'rgba(154, 52, 18, 0.88)' : 'rgba(17, 24, 39, 0.82)';
+    ctx.fillStyle = avatar.isLava
+      ? avatar.horrorMode
+        ? 'rgba(127, 29, 29, 0.92)'
+        : 'rgba(154, 52, 18, 0.88)'
+      : avatar.caught
+        ? 'rgba(63, 63, 70, 0.85)'
+        : 'rgba(17, 24, 39, 0.82)';
     ctx.fillRect(10, 12, 236, 40);
     ctx.strokeStyle =
       avatar.badge === 'admin'
@@ -260,7 +439,9 @@ export class RemotePlayerManager {
           : isTalking
             ? '#34d399'
             : avatar.isLava
-              ? '#fb923c'
+              ? avatar.horrorMode
+                ? '#ef4444'
+                : '#fb923c'
               : 'rgba(255,255,255,0.28)';
     ctx.lineWidth = isTalking || avatar.badge === 'admin' || avatar.betaBadge ? 3 : 2;
     ctx.strokeRect(10, 12, 236, 40);
@@ -272,7 +453,13 @@ export class RemotePlayerManager {
     const adminTag = avatar.badge === 'admin' ? '[AdMiN] ' : '';
     const betaTag = avatar.betaBadge ? '[BETA] ' : '';
     const prefix = isTalking ? '((o)) ' : avatar.micEnabled ? 'MIC · ' : '';
-    const suffix = avatar.isLava ? ' · LAVA' : '';
+    const suffix = avatar.isLava
+      ? avatar.horrorMode
+        ? ' · MONSTER'
+        : ' · LAVA'
+      : avatar.caught
+        ? ' · CAUGHT'
+        : '';
     ctx.fillText(`${adminTag}${betaTag}${prefix}${avatar.name}${suffix}`, 128, 33);
     avatar.labelTex.needsUpdate = true;
   }
@@ -297,8 +484,24 @@ export class RemotePlayerManager {
     const avatar = this.avatars.get(id);
     if (!avatar) return;
     this.scene.remove(avatar.rig.root);
+    this.scene.remove(avatar.noiseBeaconGroup);
+    this.scene.remove(avatar.lightBeaconGroup);
     avatar.labelTex.dispose();
     (avatar.labelSprite.material as THREE.SpriteMaterial).dispose();
+    avatar.noiseBeaconTex.dispose();
+    avatar.noiseBeaconCore.geometry.dispose();
+    (avatar.noiseBeaconCore.material as THREE.Material).dispose();
+    avatar.noiseBeaconRing.geometry.dispose();
+    (avatar.noiseBeaconRing.material as THREE.Material).dispose();
+    (avatar.noiseBeaconSprite.material as THREE.SpriteMaterial).dispose();
+    avatar.lightBeaconTex.dispose();
+    avatar.lightBeaconGroup.children.forEach((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+        (child.material as THREE.Material).dispose();
+      }
+    });
+    (avatar.lightBeaconSprite.material as THREE.SpriteMaterial).dispose();
     this.avatars.delete(id);
   }
 
@@ -308,8 +511,10 @@ export class RemotePlayerManager {
     }
   }
 
-  public update(dt: number) {
+  public update(dt: number, shadowMonsterVision?: ShadowMonsterVisionCtx) {
     const alpha = 1 - Math.exp(-22 * Math.min(dt, 0.05));
+    const nowSec = performance.now() * 0.001;
+
     for (const avatar of this.avatars.values()) {
       avatar.currentPos.lerp(avatar.targetPos, alpha);
 
@@ -326,6 +531,10 @@ export class RemotePlayerManager {
       avatar.currentRightDir.lerp(avatar.targetRightDir, alpha);
       if (avatar.currentRightDir.lengthSq() > 0.0001) {
         avatar.currentRightDir.normalize();
+      }
+
+      if (avatar.noiseRevealTimer > 0) {
+        avatar.noiseRevealTimer = Math.max(0, avatar.noiseRevealTimer - dt);
       }
 
       const torsoLeanX = THREE.MathUtils.clamp(avatar.currentPitch * 0.12, -0.14, 0.12);
@@ -345,6 +554,60 @@ export class RemotePlayerManager {
         avatar.currentRightHand,
         avatar.currentRightDir,
       );
+
+      // Apply Shadow Hunt Monster vision limits & wall/light reveals
+      if (shadowMonsterVision?.active && !avatar.isLava) {
+        _sightOrigin.copy(shadowMonsterVision.eyePos);
+        _sightTarget.set(avatar.currentPos.x, avatar.currentPos.y + 0.25, avatar.currentPos.z);
+        _sightDir.copy(_sightTarget).sub(_sightOrigin);
+        const dist = _sightDir.length();
+
+        let hasSight = true;
+        if (dist > 0.5) {
+          _sightDir.divideScalar(dist);
+          const ray = shadowMonsterVision.world.raycastAimSurface(
+            _sightOrigin,
+            _sightDir,
+            dist,
+            _sightHitPt,
+            _sightHitNorm,
+          );
+          if (ray.hit && ray.distance < dist - 0.65) {
+            hasSight = false;
+          }
+        }
+
+        const within5m = dist <= 5.0 && hasSight;
+        const canSeeByLight = !avatar.caught && avatar.flashlightOn && hasSight;
+        const canSeeByNoise = !avatar.caught && avatar.noiseRevealTimer > 0;
+
+        avatar.rig.root.visible = within5m || canSeeByLight;
+
+        avatar.noiseBeaconGroup.visible = canSeeByNoise;
+        if (canSeeByNoise) {
+          avatar.noiseBeaconGroup.position.set(
+            avatar.currentPos.x,
+            avatar.currentPos.y + 0.15,
+            avatar.currentPos.z,
+          );
+          const pulse = 0.88 + Math.sin(nowSec * 12) * 0.2;
+          avatar.noiseBeaconCore.scale.setScalar(pulse);
+          avatar.noiseBeaconRing.scale.setScalar(0.9 + Math.sin(nowSec * 9) * 0.25);
+        }
+
+        avatar.lightBeaconGroup.visible = canSeeByLight && dist > 4.2;
+        if (avatar.lightBeaconGroup.visible) {
+          avatar.lightBeaconGroup.position.set(
+            avatar.currentPos.x,
+            avatar.currentPos.y + 0.2,
+            avatar.currentPos.z,
+          );
+        }
+      } else {
+        avatar.rig.root.visible = true;
+        avatar.noiseBeaconGroup.visible = false;
+        avatar.lightBeaconGroup.visible = false;
+      }
     }
   }
 }

@@ -87,6 +87,7 @@ export interface RemotePlayerSnapshot {
   rightHandDir?: { x: number; y: number; z: number };
   flashlightOn?: boolean;
   isLava: boolean;
+  caught?: boolean;
   tagsCount: number;
   micEnabled?: boolean;
   speaking?: boolean;
@@ -125,6 +126,8 @@ export interface HudSnapshot {
   locomotionStyle: LocomotionStyle;
   mode: GameMode;
   playerIsLava: boolean;
+  playerCaught: boolean;
+  shadowHuntWaiting: boolean;
   survivorsCount: number;
   totalGorillas: number;
   roundTimeLeft: number;
@@ -143,6 +146,7 @@ export interface HudSnapshot {
     id: string;
     name: string;
     isLava: boolean;
+    caught?: boolean;
     isSelf: boolean;
     micEnabled: boolean;
     speaking: boolean;

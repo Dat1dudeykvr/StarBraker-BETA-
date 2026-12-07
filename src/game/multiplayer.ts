@@ -20,6 +20,7 @@ export interface MultiplayerCallbacks {
     roundStatus: 'active' | 'lava_win' | 'survivors_win';
     roundTimeLeft: number;
     roundWinners?: string[];
+    shadowHuntWaiting?: boolean;
     players: RemotePlayerSnapshot[];
     bots?: BotSnapshot[];
     monster?: MonsterSnapshot;
@@ -31,6 +32,7 @@ export interface MultiplayerCallbacks {
     roundStatus: 'active' | 'lava_win' | 'survivors_win';
     roundTimeLeft: number;
     roundWinners?: string[];
+    shadowHuntWaiting?: boolean;
     players: RemotePlayerSnapshot[];
     bots?: BotSnapshot[];
     monster?: MonsterSnapshot;
@@ -42,12 +44,14 @@ export interface MultiplayerCallbacks {
     attackerName: string;
     targetId: string;
     targetName: string;
+    caught?: boolean;
   }) => void;
   onRoomMode: (data: {
     mode: GameMode;
     totalOnlinePlayers?: number;
     roundStatus: 'active' | 'lava_win' | 'survivors_win';
     roundTimeLeft: number;
+    shadowHuntWaiting?: boolean;
     bots?: BotSnapshot[];
     monster?: MonsterSnapshot;
   }) => void;
@@ -55,9 +59,11 @@ export interface MultiplayerCallbacks {
     mode: GameMode;
     roundStatus: 'active' | 'lava_win' | 'survivors_win';
     roundTimeLeft: number;
+    shadowHuntWaiting?: boolean;
   }) => void;
   onAdminVerified: (isAdmin: boolean) => void;
   onBetaVerified: (isBetaUnlocked: boolean) => void;
+  onNameUnlocked?: () => void;
   onVoiceSignal: (fromId: string, signal: VoiceSignalPayload) => void;
   onKicked?: (data: { reason: string; banned: boolean }) => void;
   onNotice?: (message: string) => void;
@@ -67,6 +73,7 @@ export interface MultiplayerCallbacks {
 export class MultiplayerClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
   private disposed = false;
   private connected = false;
   private callbacks: MultiplayerCallbacks;
@@ -75,6 +82,7 @@ export class MultiplayerClient {
   public roomId: string;
   public playerName: string;
   public nameLocked = false;
+  public preferredMode: GameMode = 'tag';
   public colorHex: number;
   public adminToken: string | null = null;
   public betaToken: string | null = null;
@@ -120,9 +128,16 @@ export class MultiplayerClient {
         }
         this.connected = true;
         this.callbacks.onConnectionChange(true);
+        if (this.pingTimer !== null) {
+          window.clearInterval(this.pingTimer);
+        }
+        this.pingTimer = window.setInterval(() => {
+          this.send({ type: 'ping' });
+        }, 10000);
         this.send({
           type: 'room:join',
           roomId: this.roomId,
+          mode: this.preferredMode,
           name: this.playerName,
           nameLocked: this.nameLocked,
           colorHex: this.colorHex,
@@ -167,6 +182,7 @@ export class MultiplayerClient {
               roundWinners: Array.isArray(msg.roundWinners)
                 ? msg.roundWinners.map((w) => String(w))
                 : [],
+              shadowHuntWaiting: Boolean(msg.shadowHuntWaiting),
               players: Array.isArray(msg.players)
                 ? (msg.players as RemotePlayerSnapshot[])
                 : [],
@@ -194,6 +210,7 @@ export class MultiplayerClient {
               roundWinners: Array.isArray(msg.roundWinners)
                 ? msg.roundWinners.map((w) => String(w))
                 : [],
+              shadowHuntWaiting: Boolean(msg.shadowHuntWaiting),
               players: Array.isArray(msg.players)
                 ? (msg.players as RemotePlayerSnapshot[])
                 : [],
@@ -220,6 +237,7 @@ export class MultiplayerClient {
               attackerName: String(msg.attackerName ?? 'Star'),
               targetId: String(msg.targetId ?? ''),
               targetName: String(msg.targetName ?? 'Star'),
+              caught: Boolean(msg.caught),
             });
             break;
           }
@@ -238,6 +256,7 @@ export class MultiplayerClient {
                 typeof msg.totalOnlinePlayers === 'number' ? msg.totalOnlinePlayers : undefined,
               roundStatus: msg.roundStatus as 'active' | 'lava_win' | 'survivors_win',
               roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 180 : 150)),
+              shadowHuntWaiting: Boolean(msg.shadowHuntWaiting),
               bots: Array.isArray(msg.bots) ? (msg.bots as BotSnapshot[]) : undefined,
               monster: msg.monster as MonsterSnapshot | undefined,
             });
@@ -256,6 +275,7 @@ export class MultiplayerClient {
               mode: rawMode,
               roundStatus: msg.roundStatus as 'active' | 'lava_win' | 'survivors_win',
               roundTimeLeft: Number(msg.roundTimeLeft ?? (rawMode === 'shadow_hunt' ? 180 : 150)),
+              shadowHuntWaiting: Boolean(msg.shadowHuntWaiting),
             });
             break;
           }
@@ -265,6 +285,11 @@ export class MultiplayerClient {
           }
           case 'beta:verified': {
             this.callbacks.onBetaVerified(Boolean(msg.isBetaUnlocked));
+            break;
+          }
+          case 'name:unlocked': {
+            this.nameLocked = false;
+            this.callbacks.onNameUnlocked?.();
             break;
           }
           case 'voice:signal': {
@@ -298,6 +323,10 @@ export class MultiplayerClient {
       const handleDisconnect = () => {
         if (this.ws === ws) {
           this.ws = null;
+        }
+        if (this.pingTimer !== null) {
+          window.clearInterval(this.pingTimer);
+          this.pingTimer = null;
         }
         if (this.connected) {
           this.connected = false;
@@ -335,6 +364,7 @@ export class MultiplayerClient {
     this.send({
       type: 'room:join',
       roomId: this.roomId,
+      mode: this.preferredMode,
       name: this.playerName,
       nameLocked: this.nameLocked,
       colorHex: this.colorHex,
@@ -359,6 +389,11 @@ export class MultiplayerClient {
       colorHex: this.colorHex,
       lockName: Boolean(locked),
     });
+  }
+
+  public sendNameUnlock(token: string) {
+    this.nameLocked = false;
+    this.send({ type: 'player:unlock_name', token });
   }
 
   public sendAdminAuth(token: string) {
@@ -387,6 +422,7 @@ export class MultiplayerClient {
   }
 
   public setRoomMode(mode: GameMode) {
+    this.preferredMode = mode;
     this.send({ type: 'room:set_mode', mode });
   }
 
@@ -434,6 +470,10 @@ export class MultiplayerClient {
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
     }
     if (this.ws) {
       this.ws.close();

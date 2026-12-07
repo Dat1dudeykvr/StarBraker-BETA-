@@ -55,7 +55,7 @@ const STORAGE_SHIRT_EQUIPPED_KEY = 'starbraker_shirt_equipped';
 const STORAGE_BETA_BADGE_EQUIPPED_KEY = 'starbraker_beta_badge_equipped';
 const STORAGE_ADMIN_BADGE_EQUIPPED_KEY = 'starbraker_admin_badge_equipped';
 
-const RESERVED_DEV_NAMES = new Set(['dat1dudeykvr', 'lake', 'indigo']);
+const RESERVED_DEV_NAMES = new Set(['dat1dudeykvr', 'lake', 'indigo', 'xander']);
 
 const _camTarget = new THREE.Vector3();
 const _camDesired = new THREE.Vector3();
@@ -154,6 +154,11 @@ export class CanopyGameEngine {
 
   // Mode & Horror Monster state
   private playerIsLava = false;
+  private playerCaught = false;
+  private shadowHuntWaiting = true;
+  private lastShadowMonsterFogActive = false;
+  private lastSentLoudness = 0;
+  private desktopPoseAccum = 0;
   private tagsCount = 0;
   private roundTimeLeft = 150;
   private roundStatus: 'active' | 'lava_win' | 'survivors_win' = 'active';
@@ -383,6 +388,30 @@ export class CanopyGameEngine {
     }
   }
 
+  public async unlockVrUsername(passcode: string): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const res = await fetch('/api/name/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode }),
+      });
+      const data = (await res.json()) as { ok?: boolean; token?: string; error?: string };
+      if (!res.ok || !data.token) {
+        return { ok: false, error: data.error || 'Invalid unlock passcode' };
+      }
+      this.vrUsernameLocked = false;
+      try {
+        window.localStorage.removeItem(STORAGE_NAME_LOCKED_KEY);
+      } catch {}
+      this.multiplayer?.sendNameUnlock(data.token);
+      this.setBanner('Name unlocked! You can now type a new Star name.');
+      this.emitHud();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error reaching server' };
+    }
+  }
+
   private initScene() {
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
@@ -583,6 +612,7 @@ export class CanopyGameEngine {
         id: p.id,
         name: p.name,
         isLava: p.isLava,
+        caught: Boolean(p.caught),
         isSelf: p.id === selfId,
         micEnabled: Boolean(p.micEnabled),
         speaking: Boolean(p.speaking),
@@ -600,6 +630,7 @@ export class CanopyGameEngine {
       roundStatus: 'active' | 'lava_win' | 'survivors_win';
       roundTimeLeft: number;
       roundWinners?: string[];
+      shadowHuntWaiting?: boolean;
       players: RemotePlayerSnapshot[];
       bots?: BotSnapshot[];
       monster?: MonsterSnapshot;
@@ -619,16 +650,19 @@ export class CanopyGameEngine {
         this.remoteMonster = data.monster;
       }
       this.latestServerBots = data.bots ?? [];
+      this.shadowHuntWaiting =
+        data.mode === 'shadow_hunt' && (Boolean(data.shadowHuntWaiting) || data.players.length < 2);
 
       const selfId = this.multiplayer?.playerId ?? null;
       this.voiceChat.setSelfId(selfId);
+      this.remotePlayers.setMode(data.mode);
       this.remotePlayers.syncList(data.players, selfId);
       this.voiceChat.syncPeers(data.players.filter((p) => p.id !== selfId).map((p) => p.id));
       syncRoster(data.players);
 
       const isTagLike = this.mode === 'tag' || this.mode === 'comp_tag';
       this.bots.setVisible(isTagLike && this.latestServerBots.length > 0);
-      this.bots.setMonsterVisible(this.mode === 'shadow_hunt');
+      this.bots.setMonsterVisible(false);
 
       const prevStatus = this.roundStatus;
       this.roundStatus = data.roundStatus;
@@ -644,7 +678,7 @@ export class CanopyGameEngine {
         this.setBanner(
           data.roundStatus === 'lava_win'
             ? this.mode === 'shadow_hunt'
-              ? 'Shadow Stalker caught everyone! New round starting...'
+              ? `${this.roundWinners[0] ?? 'The Shadow Monster'} caught all Survivors!`
               : 'All Stars Tagged! Next round starting...'
             : this.roundWinners.length > 0
               ? `Survived Timer: ${this.roundWinners.join(', ')}!`
@@ -656,9 +690,29 @@ export class CanopyGameEngine {
       if (selfSnap) {
         this.tagsCount = selfSnap.tagsCount;
         if (selfSnap.isAdmin) this.isAdmin = true;
-        if (selfSnap.isLava !== this.playerIsLava) {
-          this.playerIsLava = selfSnap.isLava;
-          setGorillaAppearance(this.playerGorilla, this.playerColorHex, selfSnap.isLava);
+        if (selfSnap.name && selfSnap.name !== this.vrUsername && !this.vrUsernameLocked) {
+          this.vrUsername = selfSnap.name;
+          if (this.multiplayer) this.multiplayer.playerName = selfSnap.name;
+        }
+        this.playerCaught = Boolean(selfSnap.caught);
+        const becameShadowMonster =
+          this.mode === 'shadow_hunt' && !this.playerIsLava && selfSnap.isLava;
+        const appearanceChanged = selfSnap.isLava !== this.playerIsLava;
+        this.playerIsLava = selfSnap.isLava;
+        if (appearanceChanged) {
+          setGorillaAppearance(
+            this.playerGorilla,
+            this.playerColorHex,
+            selfSnap.isLava,
+            this.mode === 'shadow_hunt',
+          );
+        }
+        if (becameShadowMonster) {
+          this.locomotion.reset(new THREE.Vector3(0, 1.5, -20));
+          soundEngine.playMonsterRoar();
+          this.setBanner(
+            'YOU ARE THE SHADOW MONSTER! Vision limited to 5m — hunt by NOISE & LIGHTS!',
+          );
         }
       }
     };
@@ -674,6 +728,7 @@ export class CanopyGameEngine {
             this.totalOnlinePlayers = 1;
             this.maxRoomPlayers = 10;
             this.latestServerBots = [];
+            this.remotePlayers.clearAll();
             this.startRound(this.mode);
           }
           this.emitHud();
@@ -687,9 +742,11 @@ export class CanopyGameEngine {
           }
           syncMultiplayerMatchState(data);
           this.setBanner(
-            data.players.length > 1
-              ? `Joined Room ${data.roomId} (${data.players.length}/${data.maxPlayers ?? 10} Stars)`
-              : `Room ${data.roomId} ready (Up to ${data.maxPlayers ?? 10} Players)`,
+            data.mode === 'shadow_hunt' && data.players.length < 2
+              ? `Shadow Hunt Room ${data.roomId} — Waiting for 2+ players (${data.players.length}/2)`
+              : data.players.length > 1
+                ? `Joined Room ${data.roomId} (${data.players.length}/${data.maxPlayers ?? 10} Stars)`
+                : `Room ${data.roomId} ready (Up to ${data.maxPlayers ?? 10} Players)`,
           );
           this.emitHud();
         },
@@ -711,18 +768,21 @@ export class CanopyGameEngine {
             soundEngine.playTagHit(true);
           }
           if (data.targetId === selfId) {
-            this.playerIsLava = true;
-            setGorillaAppearance(this.playerGorilla, this.playerColorHex, true);
-            this.spawnImpactPulse(this.locomotion.bodyPos, _up, 0xdc2626, 2.4);
-            this.setBanner(
-              this.mode === 'shadow_hunt'
-                ? 'The Shadow Stalker heard you and caught you!'
-                : `${data.attackerName} tagged you! Chase the remaining stars!`,
-            );
+            if (this.mode === 'shadow_hunt') {
+              this.playerCaught = true;
+              this.spawnImpactPulse(this.locomotion.bodyPos, _up, 0xdc2626, 3.2);
+              this.locomotion.reset(this.world.getSpawnPos('shadow_hunt'));
+              this.setBanner(`JUMP SCARE! ${data.attackerName} caught you!`);
+            } else {
+              this.playerIsLava = true;
+              setGorillaAppearance(this.playerGorilla, this.playerColorHex, true, false);
+              this.spawnImpactPulse(this.locomotion.bodyPos, _up, 0xff5a14, 2.2);
+              this.setBanner(`${data.attackerName} tagged you! Chase the remaining stars!`);
+            }
           } else {
             this.setBanner(
               this.mode === 'shadow_hunt'
-                ? `${data.targetName} was caught by the Shadow Stalker!`
+                ? `${data.targetName} was caught by ${data.attackerName}!`
                 : `${data.attackerName} tagged ${data.targetName}!`,
             );
           }
@@ -732,6 +792,8 @@ export class CanopyGameEngine {
           if (typeof data.totalOnlinePlayers === 'number') {
             this.totalOnlinePlayers = Math.max(1, data.totalOnlinePlayers);
           }
+          this.shadowHuntWaiting = Boolean(data.shadowHuntWaiting);
+          this.playerCaught = false;
           this.applyModeVisuals(data.mode);
           this.roundStatus = data.roundStatus;
           this.roundTimeLeft = data.roundTimeLeft;
@@ -739,10 +801,12 @@ export class CanopyGameEngine {
           if (data.monster) this.remoteMonster = data.monster;
           const isTagLike = data.mode === 'tag' || data.mode === 'comp_tag';
           this.bots.setVisible(isTagLike && this.latestServerBots.length > 0);
-          this.bots.setMonsterVisible(data.mode === 'shadow_hunt');
+          this.bots.setMonsterVisible(false);
           this.setBanner(
             data.mode === 'shadow_hunt'
-              ? 'Haunted Labyrinth SHADOW HUNT (3:00 Timer) — [A] = Light, Hide in Dark Rooms!'
+              ? data.shadowHuntWaiting
+                ? 'SHADOW HUNT — Need 2+ players in room to start! Invite a friend!'
+                : 'SHADOW HUNT Active (3:00 Timer) — Stay Quiet & Beware [A] Light!'
               : data.mode === 'comp_tag'
                 ? 'Switched to Japan Sakura COMP TAG (2:30 Timer · Competitive)!'
                 : 'Switched to Japan Sakura TAG (2:30 Timer)!',
@@ -754,7 +818,18 @@ export class CanopyGameEngine {
             this.roundStatus = data.roundStatus;
             this.roundTimeLeft = data.roundTimeLeft;
             this.roundWinners = [];
-            this.setBanner('New Multiplayer Round!');
+            this.playerCaught = false;
+            this.shadowHuntWaiting = Boolean(data.shadowHuntWaiting);
+            if (!this.playerIsLava) {
+              this.locomotion.reset(this.world.getSpawnPos(data.mode));
+            }
+            this.setBanner(
+              data.mode === 'shadow_hunt'
+                ? data.shadowHuntWaiting
+                  ? 'Waiting for 2+ players in Shadow Hunt...'
+                  : 'New Shadow Hunt Round Started!'
+                : 'New Multiplayer Round!',
+            );
           }
         },
         onAdminVerified: (ok) => {
@@ -772,6 +847,13 @@ export class CanopyGameEngine {
         },
         onBetaVerified: (ok) => {
           this.isBetaUnlocked = ok;
+          this.emitHud();
+        },
+        onNameUnlocked: () => {
+          this.vrUsernameLocked = false;
+          try {
+            window.localStorage.removeItem(STORAGE_NAME_LOCKED_KEY);
+          } catch {}
           this.emitHud();
         },
         onVoiceSignal: (fromId, signal) => {
@@ -793,6 +875,7 @@ export class CanopyGameEngine {
       },
     );
     this.multiplayer.nameLocked = this.vrUsernameLocked;
+    this.multiplayer.preferredMode = this.mode;
     this.multiplayer.adminToken = this.adminToken;
     this.multiplayer.betaToken = this.betaToken;
     this.multiplayer.shirt = this.playerShirt;
@@ -928,6 +1011,11 @@ export class CanopyGameEngine {
   private applyModeVisuals(mode: GameMode) {
     const modeChanged = this.mode !== mode;
     this.mode = mode;
+    if (this.multiplayer) {
+      this.multiplayer.preferredMode = mode;
+    }
+    this.remotePlayers?.setMode(mode);
+    this.lastShadowMonsterFogActive = false;
     this.world.setModeTheme(mode);
     if (mode === 'shadow_hunt') {
       this.world.setMirrorActive(false);
@@ -943,6 +1031,8 @@ export class CanopyGameEngine {
 
     this.horrorFlashlight.intensity = !this.isVrActive && mode === 'shadow_hunt' ? 0.65 : 0;
     if (modeChanged) {
+      this.playerCaught = false;
+      this.shadowHuntWaiting = mode === 'shadow_hunt' && (!this.mpConnected || this.mpRoster.length < 2);
       if (mode === 'shadow_hunt') {
         this.flashlightOn = false;
       }
@@ -1018,7 +1108,12 @@ export class CanopyGameEngine {
     } catch {
       // Ignore storage errors
     }
-    setGorillaAppearance(this.playerGorilla, hex, this.playerIsLava);
+    setGorillaAppearance(
+      this.playerGorilla,
+      hex,
+      this.playerIsLava,
+      this.mode === 'shadow_hunt',
+    );
     this.multiplayer?.updateMeta(this.vrUsername, hex);
     this.emitHud();
   }
@@ -1149,25 +1244,24 @@ export class CanopyGameEngine {
     this.roundStatus = 'active';
     this.roundWinners = [];
     this.roundResetDelay = 0;
+    this.playerCaught = false;
+    this.shadowHuntWaiting = mode === 'shadow_hunt' && (!this.mpConnected || this.mpRoster.length < 2);
 
     this.locomotion.reset(this.world.getSpawnPos(mode));
     this.playerIsLava = false;
-    setGorillaAppearance(this.playerGorilla, this.playerColorHex, false);
+    setGorillaAppearance(this.playerGorilla, this.playerColorHex, false, mode === 'shadow_hunt');
 
+    this.bots.setMonsterVisible(false);
     if (!this.mpConnected) {
       if (mode === 'shadow_hunt') {
         this.bots.setVisible(false);
-        this.bots.setMonsterVisible(true);
-        this.bots.resetMonster();
       } else {
-        this.bots.setMonsterVisible(false);
         this.bots.setVisible(true);
         this.bots.resetAll(0);
       }
     } else {
       const isTagLike = mode === 'tag' || mode === 'comp_tag';
       this.bots.setVisible(isTagLike && this.latestServerBots.length > 0);
-      this.bots.setMonsterVisible(mode === 'shadow_hunt');
     }
     this.emitHud();
   }
@@ -1516,9 +1610,7 @@ export class CanopyGameEngine {
       this.wristWinnerTimer = Math.max(0, this.wristWinnerTimer - dt);
     }
 
-    const powerScale =
-      (this.playerIsLava && (this.mode === 'tag' || this.mode === 'comp_tag') ? 1.12 : 1.0) *
-      this.armPower;
+    const powerScale = (this.playerIsLava ? 1.12 : 1.0) * this.armPower;
 
     if (this.isVrActive) {
       const leftData = this.sampleTrackedVrHand(
@@ -1702,12 +1794,15 @@ export class CanopyGameEngine {
     }
 
     for (const ev of this.locomotion.impactEvents) {
-      // Keep running arm-swings strictly in the GREEN noise zone (1–3 bars, <= 0.24)
-      if (ev.intensity > 0.45) {
+      if (ev.intensity > 0.72) {
+        this.impactNoiseLevel = Math.min(0.48, Math.max(this.impactNoiseLevel, ev.intensity * 0.36));
+      } else if (ev.intensity > 0.42) {
         this.impactNoiseLevel = Math.min(0.24, Math.max(this.impactNoiseLevel, ev.intensity * 0.14));
       }
       const col = this.playerIsLava
-        ? 0xff7b29
+        ? this.mode === 'shadow_hunt'
+          ? 0xdc2626
+          : 0xff7b29
         : ev.surface === 'wood'
           ? 0xfde68a
           : ev.surface === 'leaves'
@@ -1740,9 +1835,30 @@ export class CanopyGameEngine {
       this.rightHandDir,
     );
 
-    this.remotePlayers.update(dt);
+    // Enforce 5-meter max vision fog & through-wall Noise / Light reveals when local player is Shadow Monster
+    const isShadowMonsterLocal =
+      this.mode === 'shadow_hunt' &&
+      this.playerIsLava &&
+      this.roundStatus === 'active' &&
+      !this.shadowHuntWaiting;
+    if (isShadowMonsterLocal) {
+      if (!this.lastShadowMonsterFogActive) {
+        this.scene.fog = new THREE.Fog(0x010104, 1.0, 5.0);
+        this.lastShadowMonsterFogActive = true;
+      }
+    } else if (this.lastShadowMonsterFogActive) {
+      this.lastShadowMonsterFogActive = false;
+      this.world.setModeTheme(this.mode);
+    }
+
     const listenerPos = this.isVrActive ? _vrHeadWorldPos : this.camera.position;
     const listenerQuat = this.isVrActive ? _vrHeadWorldQuat : this.camera.quaternion;
+    this.remotePlayers.update(dt, {
+      active: isShadowMonsterLocal,
+      eyePos: listenerPos,
+      world: this.world,
+    });
+
     const speakingMap = this.voiceChat.updateSpatialAudio(
       listenerPos,
       listenerQuat,
@@ -1750,13 +1866,20 @@ export class CanopyGameEngine {
     );
     this.remotePlayers.setLocalSpeaking(speakingMap);
 
-    // Compute live loudness for wrist watch meter & Shadow Stalker sound detection
+    // Compute live loudness for wrist watch meter & Monster sound reveal (>= 0.30)
     this.effectiveLoudness = Math.min(1, Math.max(this.voiceChat.localLoudness, this.impactNoiseLevel));
-    this.tooLoud = this.effectiveLoudness >= 0.46;
+    this.tooLoud = this.effectiveLoudness >= 0.30;
 
     this.noiseEmitAccum += dt;
-    if (this.noiseEmitAccum >= 0.1 && this.mpConnected && (this.voiceChat.micState === 'active' || this.effectiveLoudness > 0.14)) {
+    if (
+      this.noiseEmitAccum >= 0.1 &&
+      this.mpConnected &&
+      (this.voiceChat.micState === 'active' ||
+        this.effectiveLoudness > 0.04 ||
+        Math.abs(this.effectiveLoudness - this.lastSentLoudness) > 0.04)
+    ) {
       this.noiseEmitAccum = 0;
+      this.lastSentLoudness = this.effectiveLoudness;
       this.multiplayer.sendVoiceState(
         this.voiceChat.micState === 'active',
         this.voiceChat.localLoudness > 0.14,
@@ -1765,22 +1888,23 @@ export class CanopyGameEngine {
     }
 
     this.poseEmitAccum += dt;
-    if (this.poseEmitAccum >= 0.05) {
+    this.desktopPoseAccum += dt;
+    if (this.mpConnected && ((this.isVrActive && this.poseEmitAccum >= 0.05) || (!this.isVrActive && this.desktopPoseAccum >= 0.25))) {
       this.poseEmitAccum = 0;
-      if (this.mpConnected && this.isVrActive) {
-        this.multiplayer.sendPose(
-          this.locomotion.bodyPos,
-          this.locomotion.headYaw,
-          this.headPitch,
-          this.headRoll,
-          this.locomotion.leftHand.worldPos,
-          this.locomotion.rightHand.worldPos,
-          this.rightHandDir,
-          this.flashlightOn,
-        );
-      }
+      this.desktopPoseAccum = 0;
+      this.multiplayer.sendPose(
+        this.locomotion.bodyPos,
+        this.locomotion.headYaw,
+        this.headPitch,
+        this.headRoll,
+        this.locomotion.leftHand.worldPos,
+        this.locomotion.rightHand.worldPos,
+        this.rightHandDir,
+        this.flashlightOn,
+      );
     }
 
+    this.bots.setMonsterVisible(false);
     if (!this.mpConnected) {
       if (this.mode === 'tag' || this.mode === 'comp_tag') {
         this.bots.update(
@@ -1796,55 +1920,17 @@ export class CanopyGameEngine {
           this.stepTagMode(dt);
         }
       } else {
-        // Offline Solo Shadow Hunt Horror Mode (3 min timer + Jump Scare!)
-        if (this.isVrActive) {
-          if (this.roundStatus === 'active') {
-            this.roundTimeLeft = Math.max(0, this.roundTimeLeft - dt);
-            if (this.roundTimeLeft <= 0) {
-              this.roundStatus = 'survivors_win';
-              this.roundWinners = [this.vrUsername];
-              this.wristWinnerNames = [this.vrUsername];
-              this.wristWinnerTimer = 6.5;
-              this.roundResetDelay = 5.0;
-              soundEngine.playVictory();
-              this.setBanner('Survived the 3:00 Shadow Hunt timer!');
-            }
-          }
-
-          const { caughtPlayerNow } = this.bots.updateSoloMonster(
-            dt,
-            this.world,
-            this.locomotion.bodyPos,
-            this.effectiveLoudness,
-            this.playerIsLava,
-            this.flashlightOn,
-            this.locomotion.speed,
-          );
-          if (caughtPlayerNow && this.roundStatus === 'active') {
-            this.playerIsLava = true;
-            setGorillaAppearance(this.playerGorilla, this.playerColorHex, true);
-            soundEngine.playMonsterRoar();
-            this.spawnImpactPulse(this.locomotion.bodyPos, _up, 0xdc2626, 3.2);
-            this.roundStatus = 'lava_win';
-            this.roundResetDelay = 4.5;
-            this.setBanner('JUMP SCARE! THE SHADOW STALKER CAUGHT YOU!');
-          }
-          this.stepShadowHuntSoloReset(dt);
-        }
+        // Shadow Hunt has NO AI — waits cleanly for 2+ multiplayer players!
+        this.bots.setVisible(false);
+        this.roundStatus = 'active';
+        this.roundTimeLeft = 180;
+        this.shadowHuntWaiting = true;
       }
     } else {
       if (this.mode === 'tag' || this.mode === 'comp_tag') {
         this.bots.syncServerBots(this.latestServerBots, dt);
       } else {
         this.bots.setVisible(false);
-        if (this.remoteMonster.active) {
-          this.bots.syncRemoteMonster(
-            this.remoteMonster.pos,
-            this.remoteMonster.yaw,
-            this.remoteMonster.alerted,
-            dt,
-          );
-        }
       }
     }
 
@@ -1868,9 +1954,9 @@ export class CanopyGameEngine {
       const isTagLike = this.mode === 'tag' || this.mode === 'comp_tag';
 
       const survivors = this.mpConnected
-        ? this.mpRoster.filter((p) => !p.isLava).length +
+        ? this.mpRoster.filter((p) => !p.isLava && !p.caught).length +
           (isTagLike ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
-        : (this.playerIsLava ? 0 : 1) +
+        : (this.playerIsLava || this.playerCaught ? 0 : 1) +
           (isTagLike ? this.bots.bots.filter((b) => !b.isLava).length : 0);
       const total = this.mpConnected
         ? 1 +
@@ -1884,7 +1970,7 @@ export class CanopyGameEngine {
         this.playerGorilla,
         this.locomotion.speed,
         alt,
-        this.playerIsLava,
+        this.playerIsLava || this.playerCaught,
         this.mode,
         this.effectiveLoudness,
         this.tooLoud,
@@ -1931,9 +2017,13 @@ export class CanopyGameEngine {
         statusLine: `STARS ONLINE ${starsOnline}/${this.maxRoomPlayers} · IN GAME ${totalOnlinePlayers} · ${timeStr}`,
         metaLine:
           this.mode === 'shadow_hunt'
-            ? this.tooLoud
-              ? 'WARNING: TOO LOUD! THE STALKER HEARS YOU!'
-              : `SURVIVORS ${survivors}/${total} · 3:00 Timer · Hide in Dark Rooms`
+            ? this.shadowHuntWaiting || !this.mpConnected || starsOnline < 2
+              ? `WAITING FOR 2+ PLAYERS TO START (${starsOnline}/2) · NO AI`
+              : this.playerIsLava
+                ? `YOU ARE THE MONSTER (5m VISION) · HUNT NOISE & LIGHTS`
+                : this.tooLoud
+                  ? 'WARNING: TOO LOUD! MONSTER SEES YOU THROUGH WALLS!'
+                  : `SURVIVORS ${survivors}/${total} · 3:00 Timer · Hide in Dark Rooms`
             : `${survivors}/${total} LEFT · 2:30 Timer · Menu Button at Start`,
         hintLine: 'Menu Button = RGB & Cosmetics · Start House = Report/Mute · [A] Light',
         playersList,
@@ -1944,15 +2034,6 @@ export class CanopyGameEngine {
     if (this.hudEmitAccum >= 0.05) {
       this.hudEmitAccum = 0;
       this.emitHud();
-    }
-  }
-
-  private stepShadowHuntSoloReset(dt: number) {
-    if (this.roundStatus !== 'active') {
-      this.roundResetDelay -= dt;
-      if (this.roundResetDelay <= 0) {
-        this.startRound('shadow_hunt');
-      }
     }
   }
 
@@ -2054,17 +2135,16 @@ export class CanopyGameEngine {
         ? 1
         : 1 + this.bots.bots.length;
     const survivorsCount = this.mpConnected
-      ? this.mpRoster.filter((p) => !p.isLava).length +
+      ? this.mpRoster.filter((p) => !p.isLava && !p.caught).length +
         (isTagLike ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
-      : (this.playerIsLava ? 0 : 1) +
+      : (this.playerIsLava || this.playerCaught ? 0 : 1) +
         (isTagLike ? this.bots.bots.filter((b) => !b.isLava).length : 0);
 
     const vrControllersActive =
       (this.trackedLeftHand ? 1 : 0) + (this.trackedRightHand ? 1 : 0);
 
-    const monsterAlert =
-      this.mode === 'shadow_hunt' &&
-      (this.mpConnected ? this.remoteMonster.alerted : this.bots?.monsterAlerted ?? false);
+    const isWaitingShadowHunt =
+      this.mode === 'shadow_hunt' && (!this.mpConnected || this.shadowHuntWaiting || totalGorillas < 2);
 
     this.onHudUpdate({
       speed: this.locomotion.speed,
@@ -2077,6 +2157,8 @@ export class CanopyGameEngine {
       locomotionStyle: this.locomotionStyle,
       mode: this.mode,
       playerIsLava: this.playerIsLava,
+      playerCaught: this.playerCaught,
+      shadowHuntWaiting: isWaitingShadowHunt,
       survivorsCount,
       totalGorillas,
       roundTimeLeft: this.roundTimeLeft,
@@ -2100,7 +2182,7 @@ export class CanopyGameEngine {
       loudness: this.effectiveLoudness,
       tooLoud: this.tooLoud,
       flashlightOn: this.flashlightOn,
-      horrorMonsterAlert: monsterAlert,
+      horrorMonsterAlert: this.mode === 'shadow_hunt' && this.tooLoud,
       shirt: this.playerShirt,
       shirtUnlocked: this.shirtUnlocked,
       badge: this.playerBadge,

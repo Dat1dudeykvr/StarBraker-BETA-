@@ -35,6 +35,7 @@ interface GameHudProps {
   onJoinRoom: (roomId: string) => void;
   onChangeVrUsername: (name: string) => void;
   onLockVrUsername: (name: string) => void;
+  onUnlockVrUsername: (passcode: string) => Promise<{ ok: boolean; error?: string }>;
   onToggleShirt: () => void;
   onToggleBetaBadge: () => void;
   onToggleAdminBadge: () => void;
@@ -60,6 +61,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onJoinRoom,
   onChangeVrUsername,
   onLockVrUsername,
+  onUnlockVrUsername,
   onToggleShirt,
   onToggleBetaBadge,
   onToggleAdminBadge,
@@ -81,6 +83,10 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [betaCode, setBetaCode] = useState('');
   const [betaError, setBetaError] = useState<string | null>(null);
   const [betaBusy, setBetaBusy] = useState(false);
+  const [showNameUnlock, setShowNameUnlock] = useState(false);
+  const [nameUnlockCode, setNameUnlockCode] = useState('');
+  const [nameUnlockError, setNameUnlockError] = useState<string | null>(null);
+  const [nameUnlockBusy, setNameUnlockBusy] = useState(false);
 
   const rgb10 = useMemo(() => hexToRgb10(selectedColorHex), [selectedColorHex]);
   const colorCss = useMemo(
@@ -135,6 +141,21 @@ export const GameHud: React.FC<GameHudProps> = ({
     } else {
       setBetaCode('');
       setShowBetaDrawer(false);
+    }
+  };
+
+  const handleNameUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!nameUnlockCode.trim()) return;
+    setNameUnlockBusy(true);
+    setNameUnlockError(null);
+    const result = await onUnlockVrUsername(nameUnlockCode);
+    setNameUnlockBusy(false);
+    if (!result.ok) {
+      setNameUnlockError(result.error || 'Invalid passcode');
+    } else {
+      setNameUnlockCode('');
+      setShowNameUnlock(false);
     }
   };
 
@@ -196,7 +217,9 @@ export const GameHud: React.FC<GameHudProps> = ({
             </span>
             <span aria-hidden="true" className="text-stone-600">·</span>
             <span>
-              {hud.survivorsCount}/{hud.totalGorillas} Left
+              {hud.mode === 'shadow_hunt' && hud.shadowHuntWaiting
+                ? `Need 2+ Players (${1 + hud.mpRemoteCount}/2)`
+                : `${hud.survivorsCount}/${hud.totalGorillas} Left`}
             </span>
             <span aria-hidden="true" className="text-stone-600">·</span>
             <span>{formatTime(hud.roundTimeLeft)}</span>
@@ -471,17 +494,29 @@ export const GameHud: React.FC<GameHudProps> = ({
               </div>
             ) : (
               <div className="mt-4 space-y-3">
-                {/* Unique Locked-Once 20-Char Username */}
+                {/* Unique Locked-Once 20-Char Username + Unlock Passcode */}
                 <div>
-                  <div className="mb-1 flex items-center justify-between">
+                  <div className="mb-1 flex items-center justify-between gap-2">
                     <label className="text-[11px] font-medium uppercase tracking-wider text-stone-400">
                       Unique Name (20 Max · Lock Once)
                     </label>
                     {hud.vrUsernameLocked && (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
-                        <Lock className="h-3 w-3" />
-                        Locked Forever
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
+                          <Lock className="h-3 w-3" />
+                          Locked Forever
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowNameUnlock((prev) => !prev);
+                            setNameUnlockError(null);
+                          }}
+                          className="rounded border border-amber-400/40 bg-amber-950/50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-900/60 cursor-pointer"
+                        >
+                          {showNameUnlock ? 'Cancel' : 'Unlock Code'}
+                        </button>
+                      </div>
                     )}
                   </div>
                   <form
@@ -514,6 +549,33 @@ export const GameHud: React.FC<GameHudProps> = ({
                       </button>
                     )}
                   </form>
+                  {hud.vrUsernameLocked && showNameUnlock && (
+                    <form
+                      onSubmit={(e) => void handleNameUnlockSubmit(e)}
+                      className="mt-2 rounded-lg border border-amber-400/35 bg-black/60 p-2 space-y-1.5"
+                    >
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="password"
+                          value={nameUnlockCode}
+                          onChange={(e) => setNameUnlockCode(e.target.value)}
+                          placeholder="Enter name unlock code..."
+                          aria-label="Name unlock code"
+                          className="w-full rounded-md border border-white/15 bg-black/70 px-2.5 py-1 text-xs text-white focus:border-amber-400 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={nameUnlockBusy}
+                          className="rounded-md bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-stone-950 hover:bg-amber-300 cursor-pointer shrink-0"
+                        >
+                          {nameUnlockBusy ? '...' : 'Unlock'}
+                        </button>
+                      </div>
+                      {nameUnlockError && (
+                        <p className="text-[11px] text-red-400">{nameUnlockError}</p>
+                      )}
+                    </form>
+                  )}
                 </div>
 
                 {/* Multiplayer Room Code */}
@@ -764,7 +826,13 @@ export const GameHud: React.FC<GameHudProps> = ({
                               {p.betaBadge ? '[BETA] ' : ''}
                               {p.name}
                               {p.isSelf ? ' (You)' : ''}
-                              {p.isLava ? ' · LAVA' : ''}
+                              {p.isLava
+                                ? hud.mode === 'shadow_hunt'
+                                  ? ' · MONSTER'
+                                  : ' · LAVA'
+                                : p.caught
+                                  ? ' · CAUGHT'
+                                  : ''}
                             </span>
                           </div>
                           {!p.isSelf && (
@@ -849,7 +917,16 @@ export const GameHud: React.FC<GameHudProps> = ({
         {hud.isVrActive && (
           <span className="rounded-lg border border-white/10 bg-[#0e1511]/88 px-3 py-1.5 text-stone-200">
             VR Active · Timer {formatTime(hud.roundTimeLeft)} · Right [A] = Light ({hud.flashlightOn ? 'ON' : 'OFF'}) · Speed {hud.speed.toFixed(1)} m/s
-            {hud.mode === 'shadow_hunt' && (hud.tooLoud ? ' · TOO LOUD!' : ' · Stay Quiet')}
+            {hud.mode === 'shadow_hunt' &&
+              (hud.shadowHuntWaiting
+                ? ` · Need 2+ Players (${1 + hud.mpRemoteCount}/2)`
+                : hud.playerIsLava
+                  ? ' · MONSTER (5m Sight · Noise=Wallhack · Light=Visible)'
+                  : hud.playerCaught
+                    ? ' · CAUGHT'
+                    : hud.tooLoud
+                      ? ' · TOO LOUD!'
+                      : ' · Stay Quiet')}
             {hud.isAdmin && hud.badge === 'admin' && (
               <>
                 {' · '}

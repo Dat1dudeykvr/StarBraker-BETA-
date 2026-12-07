@@ -59,7 +59,7 @@ export interface VrInputFrame {
   turnStickX: number;
 }
 
-const GRAVITY = 15.2;
+const GRAVITY = 10.4;
 const BODY_RADIUS = 0.22;
 const HAND_RADIUS = 0.155;
 const DESKTOP_REACH = 2.35;
@@ -68,8 +68,8 @@ const MAX_ALTITUDE = 50.0;
 const MAX_ARM_TETHER = 1.12;
 const VR_ARM_LENGTH_SCALE = 1.18;
 const VR_SHOULDER_DROP = 0.20;
-const VR_JUMP_MULTIPLIER = 1.1;
-const VR_MAX_LAUNCH_SPEED = 15.2;
+const VR_JUMP_MULTIPLIER = 1.18;
+const VR_MAX_LAUNCH_SPEED = 14.8;
 const TORSO_BELOW_EYE = 0.48;
 const TORSO_BEHIND_EYE = 0.24;
 
@@ -598,7 +598,7 @@ export class GorillaLocomotion {
   private integrateBody(dt: number, world: CanopyWorld) {
     const anyPlanted = this.leftHand.planted || this.rightHand.planted;
 
-    const gravScale = anyPlanted && this.velocity.y < 0 ? 0.32 : 1.0;
+    const gravScale = anyPlanted && this.velocity.y < 0 ? 0.26 : 1.0;
     this.velocity.y -= GRAVITY * gravScale * dt;
 
     const drag = this.grounded ? 5.2 : 0.16;

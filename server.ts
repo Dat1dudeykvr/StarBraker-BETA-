@@ -30,6 +30,7 @@ interface ServerPlayer {
   rightHandDir: Vec3;
   flashlightOn: boolean;
   isLava: boolean;
+  caught: boolean;
   tagsCount: number;
   micEnabled: boolean;
   speaking: boolean;
@@ -111,8 +112,9 @@ const MAX_TAG_PLAYERS = 10;
 const MAX_SHADOW_HUNT_PLAYERS = 10;
 const TARGET_TAG_TOTAL = 10; // 1 human + 9 AI = 10 max -> each joining human replaces 1 AI until 10 humans!
 const MAX_NAME_LEN = 20;
-const RESERVED_DEV_NAMES = new Set(['dat1dudeykvr', 'lake', 'indigo']);
+const RESERVED_DEV_NAMES = new Set(['dat1dudeykvr', 'lake', 'indigo', 'xander']);
 const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+const NAME_UNLOCK_TOKEN_TTL_MS = 10 * 60 * 1000;
 const ADMIN_HASH_FILE = path.resolve('.starbraker-admin.json');
 const BETA_HASH_FILE = path.resolve('.starbraker-beta.json');
 
@@ -251,6 +253,8 @@ function isInHidingRoom(pos: Vec3): boolean {
 const rooms = new Map<string, GameRoom>();
 const adminSessions = new Map<string, number>();
 const betaSessions = new Map<string, number>();
+const nameUnlockSessions = new Map<string, number>();
+const socketRefs = new WeakMap<WebSocket, { room: GameRoom | null; playerId: string }>();
 
 let persistedAdminHash: StoredAdminHash | null = null;
 try {
@@ -785,6 +789,29 @@ function verifyBetaToken(token: unknown): boolean {
   return true;
 }
 
+function verifyNameUnlockPasscode(passcode: string): boolean {
+  const clean = passcode.trim();
+  if (clean.length === 0) return false;
+  const expected = process.env.NAME_UNLOCK_PASSCODE?.trim() || '7685';
+  const a = crypto.createHash('sha256').update(clean).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function createNameUnlockToken(): string {
+  const token = crypto.randomBytes(24).toString('hex');
+  nameUnlockSessions.set(token, Date.now() + NAME_UNLOCK_TOKEN_TTL_MS);
+  return token;
+}
+
+function consumeNameUnlockToken(token: unknown): boolean {
+  if (typeof token !== 'string' || token.length < 16) return false;
+  const exp = nameUnlockSessions.get(token);
+  if (!exp) return false;
+  nameUnlockSessions.delete(token);
+  return Date.now() <= exp;
+}
+
 function sanitizeRoomCode(raw: unknown): string {
   if (typeof raw !== 'string') return 'SAKURA';
   const cleaned = raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
@@ -797,11 +824,29 @@ function sanitizeName(raw: unknown): string {
   return cleaned.length > 0 ? cleaned : 'QuestStar';
 }
 
+function reapDisconnectedPlayers(now: number) {
+  for (const room of rooms.values()) {
+    for (const [pid, player] of room.players.entries()) {
+      if (now - player.lastHeartbeat > 35_000 || player.socket.readyState !== WebSocket.OPEN) {
+        room.players.delete(pid);
+        room.reports.delete(pid);
+        const ref = socketRefs.get(player.socket);
+        if (ref) ref.room = null;
+        broadcastToRoom(room, { type: 'player:left', id: pid });
+      }
+    }
+    if (room.players.size === 0) {
+      rooms.delete(room.id);
+    }
+  }
+}
+
 function resolveUniquePlayerName(
   raw: unknown,
   room: GameRoom,
   playerId: string,
   isAdmin: boolean,
+  autoSuffixIfUnlocked = false,
 ): { ok: true; name: string } | { ok: false; error: string } {
   let base = sanitizeName(raw);
   const lower = base.toLowerCase();
@@ -814,21 +859,25 @@ function resolveUniquePlayerName(
     };
   }
 
-  // Ensure name is not already used in any room by another online player
-  let taken = false;
-  for (const r of rooms.values()) {
-    for (const p of r.players.values()) {
-      if (p.id !== playerId && p.name.toLowerCase() === lower) {
-        taken = true;
-        break;
+  const isNameTakenOnline = (candidateLower: string) => {
+    for (const r of rooms.values()) {
+      for (const p of r.players.values()) {
+        if (p.id !== playerId && p.name.toLowerCase() === candidateLower) {
+          return true;
+        }
       }
     }
-    if (taken) break;
-  }
+    return false;
+  };
 
-  if (taken) {
-    if (base === 'QuestStar') {
-      base = `QuestStar_${Math.floor(100 + Math.random() * 900)}`;
+  if (isNameTakenOnline(lower)) {
+    if (autoSuffixIfUnlocked || base === 'QuestStar' || /^QuestStar_\d+$/.test(base)) {
+      const stem = base.replace(/_\d{3}$/, '').slice(0, 15) || 'QuestStar';
+      let candidate = `${stem}_${Math.floor(100 + Math.random() * 900)}`;
+      for (let attempt = 0; attempt < 8 && isNameTakenOnline(candidate.toLowerCase()); attempt++) {
+        candidate = `${stem}_${Math.floor(100 + Math.random() * 900)}`;
+      }
+      base = candidate;
     } else {
       return {
         ok: false,
@@ -1000,6 +1049,7 @@ function serializePlayer(p: ServerPlayer) {
     rightHandDir: p.rightHandDir,
     flashlightOn: p.flashlightOn,
     isLava: p.isLava,
+    caught: p.caught,
     tagsCount: p.tagsCount,
     micEnabled: p.micEnabled,
     speaking: p.speaking,
@@ -1022,14 +1072,18 @@ function serializeBot(b: ServerBot) {
   };
 }
 
-function serializeMonster(room: GameRoom) {
+function serializeMonster(_room: GameRoom) {
   return {
-    active: room.mode === 'shadow_hunt',
-    pos: room.monster.pos,
-    yaw: room.monster.yaw,
-    alerted: room.monster.alerted,
-    targetName: room.monster.targetName,
+    active: false,
+    pos: { x: 0, y: 1.5, z: -20 },
+    yaw: 0,
+    alerted: false,
+    targetName: null,
   };
+}
+
+function isShadowHuntWaiting(room: GameRoom): boolean {
+  return room.mode === 'shadow_hunt' && room.players.size < 2;
 }
 
 function distSq(a: Vec3, b: Vec3): number {
@@ -1051,6 +1105,7 @@ function startModeRound(room: GameRoom, mode: GameMode, now: number) {
   const list = Array.from(room.players.values());
   list.forEach((p) => {
     p.isLava = false;
+    p.caught = false;
     p.tagsCount = 0;
     p.tagCooldownUntil = now + 1000;
     p.flashlightOn = false;
@@ -1069,6 +1124,52 @@ function startModeRound(room: GameRoom, mode: GameMode, now: number) {
       const starter = list[Math.floor(Math.random() * list.length)];
       starter.isLava = true;
     }
+  } else if (mode === 'shadow_hunt') {
+    if (list.length >= 2) {
+      const monsterPlayer = list[Math.floor(Math.random() * list.length)];
+      monsterPlayer.isLava = true;
+      monsterPlayer.pos = { x: 0, y: 1.5, z: -20 };
+      list.forEach((p) => {
+        if (p.id !== monsterPlayer.id) {
+          p.pos = { x: 0, y: 1.4, z: 83.0 };
+        }
+      });
+    }
+  }
+}
+
+function syncShadowHuntPlayerCount(room: GameRoom, now: number) {
+  if (room.mode !== 'shadow_hunt') return;
+  const list = Array.from(room.players.values());
+  if (list.length < 2) {
+    room.roundStatus = 'active';
+    room.roundEndsAt = now + SHADOW_HUNT_ROUND_DURATION_MS;
+    room.roundResetAt = 0;
+    room.roundWinners = [];
+    for (const p of list) {
+      p.isLava = false;
+      p.caught = false;
+    }
+    return;
+  }
+
+  const hasMonster = list.some((p) => p.isLava);
+  if (!hasMonster) {
+    startModeRound(room, 'shadow_hunt', now);
+    const monsterPlayer = list.find((p) => p.isLava);
+    broadcastToRoom(room, {
+      type: 'room:round_reset',
+      mode: room.mode,
+      roundStatus: room.roundStatus,
+      roundTimeLeft: SHADOW_HUNT_ROUND_DURATION_MS / 1000,
+      shadowHuntWaiting: false,
+    });
+    if (monsterPlayer) {
+      broadcastToRoom(room, {
+        type: 'room:notice',
+        message: `${monsterPlayer.name} is the Shadow Monster! 3:00 Timer started!`,
+      });
+    }
   }
 }
 
@@ -1083,6 +1184,8 @@ function leaveCurrentRoom(socketRoomRef: { room: GameRoom | null; playerId: stri
   }
   if (room.players.size === 0) {
     rooms.delete(room.id);
+  } else {
+    syncShadowHuntPlayerCount(room, Date.now());
   }
   socketRoomRef.room = null;
 }
@@ -1193,6 +1296,16 @@ async function main() {
     res.json({ ok: true, token });
   });
 
+  app.post('/api/name/unlock', (req, res) => {
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (!verifyNameUnlockPasscode(passcode)) {
+      res.status(401).json({ error: 'Invalid name unlock passcode.' });
+      return;
+    }
+    const token = createNameUnlockToken();
+    res.json({ ok: true, token });
+  });
+
   app.get('/.well-known/assetlinks.json', (_req, res) => {
     const packageName = process.env.QUEST_PACKAGE_NAME || 'com.starbraker.vr';
     const fingerprintsRaw = process.env.QUEST_SHA256_FINGERPRINT || '';
@@ -1246,6 +1359,7 @@ async function main() {
       room: null,
       playerId,
     };
+    socketRefs.set(socket, socketRef);
 
     socket.on('message', (data) => {
       let msg: Record<string, unknown>;
@@ -1258,7 +1372,16 @@ async function main() {
 
       const now = Date.now();
 
+      if (msg.type === 'ping') {
+        if (socketRef.room) {
+          const p = socketRef.room.players.get(playerId);
+          if (p) p.lastHeartbeat = now;
+        }
+        return;
+      }
+
       if (msg.type === 'room:join') {
+        reapDisconnectedPlayers(now);
         const roomId = sanitizeRoomCode(msg.roomId);
         const colorHex = sanitizeColor(msg.colorHex);
         const isAdmin = verifyAdminToken(msg.adminToken);
@@ -1267,7 +1390,14 @@ async function main() {
         const badge: StarBadge = isAdmin && msg.badge === 'admin' ? 'admin' : null;
         const betaBadge = isBetaUnlocked && Boolean(msg.betaBadge);
 
+        const roomExisted = rooms.has(roomId);
         const room = getOrCreateRoom(roomId);
+        if (!roomExisted || room.players.size === 0) {
+          const reqMode = msg.mode === 'infection' ? 'tag' : msg.mode;
+          if (reqMode === 'tag' || reqMode === 'comp_tag' || reqMode === 'shadow_hunt') {
+            startModeRound(room, reqMode, now);
+          }
+        }
         const roomMax = getMaxPlayersForRoom(room);
         if (!room.players.has(playerId) && room.players.size >= roomMax) {
           sendJson(socket, {
@@ -1280,7 +1410,7 @@ async function main() {
         const existingPlayer = room.players.get(playerId);
         const nameCheck = existingPlayer?.nameLocked
           ? { ok: true as const, name: existingPlayer.name }
-          : resolveUniquePlayerName(msg.name, room, playerId, isAdmin);
+          : resolveUniquePlayerName(msg.name, room, playerId, isAdmin, !msg.nameLocked);
         if (!nameCheck.ok) {
           sendJson(socket, {
             type: 'room:error',
@@ -1315,6 +1445,7 @@ async function main() {
             rightHandDir: { x: 0, y: 0, z: -1 },
             flashlightOn: false,
             isLava: false,
+            caught: false,
             tagsCount: 0,
             micEnabled: false,
             speaking: false,
@@ -1353,6 +1484,9 @@ async function main() {
             { type: 'player:joined', player: serializePlayer(player) },
             playerId,
           );
+          if (room.mode === 'shadow_hunt') {
+            syncShadowHuntPlayerCount(room, now);
+          }
         } else {
           if (!player.nameLocked) {
             player.name = name;
@@ -1377,6 +1511,7 @@ async function main() {
           roundStatus: room.roundStatus,
           roundTimeLeft: Math.max(0, (room.roundEndsAt - now) / 1000),
           roundWinners: room.roundWinners,
+          shadowHuntWaiting: isShadowHuntWaiting(room),
           players: Array.from(room.players.values()).map(serializePlayer),
           bots: getActiveBots(room).map(serializeBot),
           monster: serializeMonster(room),
@@ -1406,6 +1541,16 @@ async function main() {
           sendJson(socket, { type: 'beta:verified', isBetaUnlocked: true });
         } else {
           sendJson(socket, { type: 'room:error', message: 'Beta badge code token expired or invalid' });
+        }
+        return;
+      }
+
+      if (msg.type === 'player:unlock_name') {
+        if (consumeNameUnlockToken(msg.token)) {
+          player.nameLocked = false;
+          sendJson(socket, { type: 'name:unlocked', ok: true });
+        } else {
+          sendJson(socket, { type: 'room:error', message: 'Name unlock token invalid or expired.' });
         }
         return;
       }
@@ -1452,7 +1597,7 @@ async function main() {
 
       if (msg.type === 'player:meta') {
         if (msg.name !== undefined && !player.nameLocked) {
-          const check = resolveUniquePlayerName(msg.name, room, playerId, player.isAdmin);
+          const check = resolveUniquePlayerName(msg.name, room, playerId, player.isAdmin, false);
           if (!check.ok) {
             sendJson(socket, { type: 'room:error', message: check.error });
           } else {
@@ -1517,6 +1662,8 @@ async function main() {
             reason: 'Removed after player reports',
             banned: false,
           });
+          const targetRef = socketRefs.get(target.socket);
+          if (targetRef) targetRef.room = null;
           room.players.delete(targetId);
           room.reports.delete(targetId);
           broadcastToRoom(room, { type: 'player:left', id: targetId });
@@ -1524,6 +1671,7 @@ async function main() {
             type: 'room:notice',
             message: `${target.name} was removed from Room ${room.id} after reports.`,
           });
+          syncShadowHuntPlayerCount(room, now);
         } else {
           sendJson(socket, {
             type: 'room:notice',
@@ -1555,6 +1703,8 @@ async function main() {
               : `Kicked from Room ${room.id} by AdMiN (${player.name})`,
           banned: action === 'ban',
         });
+        const targetRef = socketRefs.get(target.socket);
+        if (targetRef) targetRef.room = null;
         room.players.delete(targetId);
         room.reports.delete(targetId);
         broadcastToRoom(room, { type: 'player:left', id: targetId });
@@ -1562,6 +1712,7 @@ async function main() {
           type: 'room:notice',
           message: `AdMiN ${player.name} ${action === 'ban' ? 'banned' : 'kicked'} ${target.name}!`,
         });
+        syncShadowHuntPlayerCount(room, now);
         return;
       }
 
@@ -1599,6 +1750,7 @@ async function main() {
           totalOnlinePlayers: getTotalPlayersOnline(),
           roundStatus: room.roundStatus,
           roundTimeLeft: getRoundDurationMs(room.mode) / 1000,
+          shadowHuntWaiting: isShadowHuntWaiting(room),
           bots: getActiveBots(room).map(serializeBot),
           monster: serializeMonster(room),
         });
@@ -1614,20 +1766,16 @@ async function main() {
     });
   });
 
-  // Authoritative 20Hz Loop: Infection (humans + dynamic AI replacement) & Shadow Hunt (real humans only!)
+  // Authoritative 20Hz Loop: Tag/Comp Tag & Shadow Hunt Player-vs-Monster (No AI in Shadow Hunt!)
   const tagDistSq = 1.42 * 1.42;
-  const monsterCatchDistSq = 1.68 * 1.68;
+  const monsterCatchDistSq = 1.62 * 1.62;
   setInterval(() => {
     const now = Date.now();
     const dt = TICK_MS / 1000;
 
+    reapDisconnectedPlayers(now);
+
     for (const room of rooms.values()) {
-      for (const [pid, player] of room.players.entries()) {
-        if (now - player.lastHeartbeat > 30_000 || player.socket.readyState !== WebSocket.OPEN) {
-          room.players.delete(pid);
-          broadcastToRoom(room, { type: 'player:left', id: pid });
-        }
-      }
       if (room.players.size === 0) {
         rooms.delete(room.id);
         continue;
@@ -1986,200 +2134,60 @@ async function main() {
           });
         }
       } else if (room.mode === 'shadow_hunt') {
-        // Real Humans ONLY (no Star AI bots!), 3:00 (180s) survival timer!
-        if (room.roundStatus === 'active') {
-          const m = room.monster;
-          let loudestPlayer: ServerPlayer | null = null;
-          let loudestScore = 0.299;
-
+        // Real Humans ONLY (No AI Monster!): Requires 2+ players, 1 Monster vs Survivors, 3:00 timer!
+        if (players.length < 2) {
+          room.roundStatus = 'active';
+          room.roundEndsAt = now + SHADOW_HUNT_ROUND_DURATION_MS;
+          room.roundResetAt = 0;
+          room.roundWinners = [];
           for (const p of players) {
-            if (p.isLava) continue;
-            const inSafeAirlock = Math.abs(p.pos.x) < 7.0 && p.pos.z > 76.0;
-            if (inSafeAirlock) continue;
-
-            // Monster is blind past 5m (dSq <= 25), or 2.5m if quietly hiding in a dark room!
-            // Monster hears noise >= 0.30 (Yellow, Red, or within 2 bars of Yellow).
-            const hiddenInDarkRoom =
-              isInHidingRoom(p.pos) && !p.flashlightOn && p.loudness < 0.30;
-            const dSq = distSq(m.pos, p.pos);
-            const hasSight =
-              !segmentBlockedByShadowWall(m.pos.x, m.pos.z, p.pos.x, p.pos.z, 0.25) &&
-              (hiddenInDarkRoom ? dSq <= 6.25 : dSq <= 25.0);
-            const closenessNoise = hasSight ? 0.65 : 0;
-            const noise = Math.max(p.loudness, closenessNoise);
-            if (noise >= 0.30 && noise > loudestScore) {
-              loudestScore = noise;
-              loudestPlayer = p;
-            }
+            p.isLava = false;
+            p.caught = false;
+          }
+        } else if (room.roundStatus === 'active') {
+          let monsterPlayer = players.find((p) => p.isLava) ?? null;
+          if (!monsterPlayer) {
+            syncShadowHuntPlayerCount(room, now);
+            monsterPlayer = players.find((p) => p.isLava) ?? null;
           }
 
-          if (loudestPlayer) {
-            m.alerted = true;
-            m.targetId = loudestPlayer.id;
-            m.targetName = loudestPlayer.name;
-            m.alertTimerMs = 5200;
-          } else if (m.alertTimerMs > 0) {
-            m.alertTimerMs = Math.max(0, m.alertTimerMs - TICK_MS);
-            if (m.alertTimerMs <= 0) {
-              m.alerted = false;
-              m.targetId = null;
-              m.targetName = null;
-            }
-          }
-
-          // Adaptive Stalker Learning: track which hiding rooms players use across rounds!
-          for (let rIdx = 0; rIdx < HIDING_ROOMS.length; rIdx++) {
-            room.aiMemory.roomHeat[rIdx] *= 0.9994;
-          }
-          for (const p of players) {
-            if (p.isLava) continue;
-            for (let rIdx = 0; rIdx < HIDING_ROOMS.length; rIdx++) {
-              const hr = HIDING_ROOMS[rIdx];
-              if (Math.abs(p.pos.x - hr.cx) < 11.4 && Math.abs(p.pos.z - hr.cz) < 16.4) {
-                room.aiMemory.roomHeat[rIdx] = Math.min(
-                  10,
-                  room.aiMemory.roomHeat[rIdx] + (p.loudness >= 0.2 ? 0.14 : 0.055),
-                );
-                break;
-              }
-            }
-          }
-
-          let goalPos: Vec3;
-          let moveSpeed = 4.4;
-          const targetPlayer = m.targetId ? room.players.get(m.targetId) : null;
-          if (m.alerted && targetPlayer && !targetPlayer.isLava) {
-            // Predict corridor exit / movement direction to cut off fleeing players (10x AI / +0.15 faster)
-            const predX = targetPlayer.pos.x + targetPlayer.vel.x * 0.72;
-            const predZ = targetPlayer.pos.z + targetPlayer.vel.z * 0.72;
-            const predictedGoal = !segmentBlockedByShadowWall(
-              targetPlayer.pos.x,
-              targetPlayer.pos.z,
-              predX,
-              predZ,
-              0.42,
-            )
-              ? { x: predX, y: targetPlayer.pos.y, z: predZ }
-              : targetPlayer.pos;
-            goalPos = nextHallwayStep(m.pos, predictedGoal);
-            moveSpeed = Math.max(6.8, Math.min(11.0, Math.max(7.0, targetPlayer.speed || 6.2) + 0.15));
-          } else {
-            // Check hottest learned hiding room first before random hallway patrol!
-            let hotRoomIdx = -1;
-            let bestHeat = 0.25;
-            for (let rIdx = 0; rIdx < HIDING_ROOMS.length; rIdx++) {
-              if (
-                room.aiMemory.roomHeat[rIdx] > bestHeat &&
-                now >= room.aiMemory.roomSweepCooldownUntil[rIdx]
-              ) {
-                bestHeat = room.aiMemory.roomHeat[rIdx];
-                hotRoomIdx = rIdx;
-              }
-            }
-
-            if (hotRoomIdx !== -1) {
-              const hr = HIDING_ROOMS[hotRoomIdx];
-              const roomCenter = { x: hr.cx, y: 1.5, z: hr.cz };
-              if (distSq(m.pos, roomCenter) < 20.0) {
-                room.aiMemory.roomSweepCooldownUntil[hotRoomIdx] = now + 14_000;
-              }
-              goalPos = nextHallwayStep(m.pos, roomCenter);
-            } else {
-              const patrolTarget = HALLWAY_NODES[m.patrolNode % HALLWAY_NODES.length];
-              if (distSq(m.pos, patrolTarget) < 3.0) {
-                const adj = HALLWAY_EDGES[m.patrolNode % HALLWAY_NODES.length];
-                m.patrolNode = adj[Math.floor(Math.random() * adj.length)];
-              }
-              goalPos = HALLWAY_NODES[m.patrolNode % HALLWAY_NODES.length];
-            }
-          }
-
-          const dx = goalPos.x - m.pos.x;
-          const dz = goalPos.z - m.pos.z;
-          const dist = Math.hypot(dx, dz);
-          if (dist > 0.2) {
-            const subSteps = 3;
-            const subStep = Math.min(dist, moveSpeed * dt) / subSteps;
-            const vx = dx / dist;
-            const vz = dz / dist;
-            for (let s = 0; s < subSteps; s++) {
-              m.pos.x += vx * subStep;
-              m.pos.y = 1.5;
-              m.pos.z += vz * subStep;
-              const hit = resolveCircleAgainstShadowWalls(m.pos, 0.56);
-              if (hit) {
-                // Slide tangentially along hiding-room/corridor walls rather than wedging flat against them
-                const tx = -vz;
-                const tz = vx;
-                m.pos.x += tx * subStep * 0.45;
-                m.pos.z += tz * subStep * 0.45;
-                resolveCircleAgainstShadowWalls(m.pos, 0.56);
-              }
-              m.pos.z = Math.min(62.2, m.pos.z);
-            }
-            m.yaw = Math.atan2(-dx, -dz);
-          }
-
-          // Anti-stuck recovery if monster gets wedged on a partition/corner
-          const mMovedSq =
-            (m.pos.x - m.lastProgressPos.x) * (m.pos.x - m.lastProgressPos.x) +
-            (m.pos.z - m.lastProgressPos.z) * (m.pos.z - m.lastProgressPos.z);
-          if (mMovedSq < 0.01) {
-            m.stuckTicks += 1;
-            if (m.stuckTicks >= 10) {
-              m.stuckTicks = 0;
-              let nearestIdx = 0;
-              let bestNodeD = Infinity;
-              for (let nIdx = 0; nIdx < HALLWAY_NODES.length; nIdx++) {
-                const node = HALLWAY_NODES[nIdx];
-                if (segmentBlockedByShadowWall(m.pos.x, m.pos.z, node.x, node.z, 0.42)) continue;
-                const d = distSq(m.pos, node);
-                if (d < bestNodeD) {
-                  bestNodeD = d;
-                  nearestIdx = nIdx;
-                }
-              }
-              const hop = HALLWAY_NODES[nearestIdx];
-              m.pos.x = m.pos.x * 0.55 + hop.x * 0.45;
-              m.pos.z = m.pos.z * 0.55 + hop.z * 0.45;
-              resolveCircleAgainstShadowWalls(m.pos, 0.56);
-              m.patrolNode = (nearestIdx + 1) % HALLWAY_NODES.length;
-              m.lastProgressPos = { ...m.pos };
-            }
-          } else {
-            m.stuckTicks = 0;
-            m.lastProgressPos = { ...m.pos };
-          }
-
-          if (now >= m.attackCooldownUntil) {
-            for (const p of players) {
-              if (p.isLava) continue;
-              const inSafeAirlock = Math.abs(p.pos.x) < 7.0 && p.pos.z > 76.0;
+          if (monsterPlayer && now >= monsterPlayer.tagCooldownUntil) {
+            for (const target of players) {
+              if (target.id === monsterPlayer.id || target.isLava || target.caught) continue;
+              const inSafeAirlock = Math.abs(target.pos.x) < 7.0 && target.pos.z > 76.0;
               if (inSafeAirlock) continue;
-              if (distSq(m.pos, p.pos) < monsterCatchDistSq) {
-                p.isLava = true;
-                m.attackCooldownUntil = now + 1000;
+
+              const hit =
+                distSq(monsterPlayer.pos, target.pos) < monsterCatchDistSq ||
+                distSq(monsterPlayer.leftHand, target.pos) < monsterCatchDistSq ||
+                distSq(monsterPlayer.rightHand, target.pos) < monsterCatchDistSq ||
+                distSq(monsterPlayer.pos, target.leftHand) < monsterCatchDistSq ||
+                distSq(monsterPlayer.pos, target.rightHand) < monsterCatchDistSq;
+              if (hit) {
+                target.caught = true;
+                monsterPlayer.tagsCount += 1;
+                monsterPlayer.tagCooldownUntil = now + 1000;
                 broadcastToRoom(room, {
                   type: 'player:tagged',
-                  attackerId: 'shadow_hunter',
-                  attackerName: 'Shadow Stalker',
-                  targetId: p.id,
-                  targetName: p.name,
+                  caught: true,
+                  attackerId: monsterPlayer.id,
+                  attackerName: monsterPlayer.name,
+                  targetId: target.id,
+                  targetName: target.name,
                 });
                 break;
               }
             }
           }
 
-          const survivingHumans = players.filter((p) => !p.isLava);
-          const survivors = survivingHumans.length;
-          if (survivors === 0) {
+          const aliveSurvivors = players.filter((p) => !p.isLava && !p.caught);
+          if (aliveSurvivors.length === 0) {
             room.roundStatus = 'lava_win';
-            room.roundWinners = [];
+            room.roundWinners = monsterPlayer ? [monsterPlayer.name] : [];
             room.roundResetAt = now + ROUND_RESET_DELAY_MS;
           } else if (now >= room.roundEndsAt) {
             room.roundStatus = 'survivors_win';
-            room.roundWinners = survivingHumans.map((p) => p.name);
+            room.roundWinners = aliveSurvivors.map((p) => p.name);
             room.roundResetAt = now + ROUND_RESET_DELAY_MS;
           }
         } else if (now >= room.roundResetAt) {
@@ -2189,6 +2197,7 @@ async function main() {
             mode: room.mode,
             roundStatus: room.roundStatus,
             roundTimeLeft: SHADOW_HUNT_ROUND_DURATION_MS / 1000,
+            shadowHuntWaiting: isShadowHuntWaiting(room),
           });
         }
       }
@@ -2201,6 +2210,7 @@ async function main() {
         roundStatus: room.roundStatus,
         roundTimeLeft: Math.max(0, (room.roundEndsAt - now) / 1000),
         roundWinners: room.roundWinners,
+        shadowHuntWaiting: isShadowHuntWaiting(room),
         players: players.map(serializePlayer),
         bots: activeBots.map(serializeBot),
         monster: serializeMonster(room),

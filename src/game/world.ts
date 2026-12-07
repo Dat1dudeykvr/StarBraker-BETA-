@@ -1430,10 +1430,10 @@ export function buildCanopyWorld(
   }
   const aiPerches: THREE.Vector3[] = [...sakuraPerches];
 
-  // 13. Devs (20 slots, incl. indigo) & Beta Testers (50 slots) Boards side-by-side on the LEFT wall of Start Hub!
+  // 13. Devs (20 slots, incl. indigo & xander) & Beta Testers (50 slots) Boards side-by-side on the LEFT wall of Start Hub!
   const devsBoardSakura = createListBoardGroup(
     'DEVELOPERS',
-    ['dat1dudeykvr', 'lake', 'indigo'],
+    ['dat1dudeykvr', 'lake', 'indigo', 'xander'],
     20,
     '#181116',
     '#f59e0b',
@@ -1448,7 +1448,7 @@ export function buildCanopyWorld(
 
   const betaBoardSakura = createListBoardGroup(
     'BETA TESTERS',
-    ['collin', 'xander'],
+    ['collin', 'trxxpaa', 'Jacoby', 'redsharkbait'],
     50,
     '#12060a',
     '#ef4444',
@@ -1807,10 +1807,10 @@ export function buildCanopyWorld(
     rotY: -Math.PI / 2,
   };
 
-  // Devs (20 slots, incl. indigo) & Beta Testers (50 slots) Boards side-by-side on LEFT wall of Shadow Hunt Airlock!
+  // Devs (20 slots, incl. indigo & xander) & Beta Testers (50 slots) Boards side-by-side on LEFT wall of Shadow Hunt Airlock!
   const devsBoardHall = createListBoardGroup(
     'DEVELOPERS',
-    ['dat1dudeykvr', 'lake', 'indigo'],
+    ['dat1dudeykvr', 'lake', 'indigo', 'xander'],
     20,
     '#181116',
     '#f59e0b',
@@ -1825,7 +1825,7 @@ export function buildCanopyWorld(
 
   const betaBoardHall = createListBoardGroup(
     'BETA TESTERS',
-    ['collin', 'xander'],
+    ['collin', 'trxxpaa', 'Jacoby', 'redsharkbait'],
     50,
     '#12060a',
     '#ef4444',

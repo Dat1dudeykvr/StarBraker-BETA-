@@ -793,7 +793,15 @@ export function updateWristWatch(
   ctx.font = 'bold 14px sans-serif';
   ctx.textAlign = 'right';
   ctx.fillText(
-    isTagLike ? (isLava ? 'LAVA' : isComp ? 'COMP TAG' : 'TAG') : isLava ? 'CAUGHT' : 'SHADOW HUNT',
+    isTagLike
+      ? isLava
+        ? 'LAVA'
+        : isComp
+          ? 'COMP TAG'
+          : 'TAG'
+      : isLava
+        ? 'MONSTER / OUT'
+        : 'SHADOW HUNT',
     242,
     62,
   );
@@ -838,8 +846,37 @@ export function updateWristWatch(
   texture.needsUpdate = true;
 }
 
-export function setGorillaAppearance(rig: GorillaRig, baseColorHex: number, isLava: boolean) {
-  if (isLava) {
+export function setGorillaAppearance(
+  rig: GorillaRig,
+  baseColorHex: number,
+  isLava: boolean,
+  horrorMonster = false,
+) {
+  if (isLava && horrorMonster) {
+    rig.furMat.color.setHex(0x0b0509);
+    rig.furMat.emissive.setHex(0x3a050d);
+    rig.furMat.emissiveIntensity = 0.55;
+
+    rig.skinMat.color.setHex(0x050204);
+    rig.skinMat.emissive.setHex(0x7f1d1d);
+    rig.skinMat.emissiveIntensity = 0.45;
+
+    rig.handMat.color.setHex(0x991b1b);
+    rig.handMat.emissive.setHex(0xdc2626);
+    rig.handMat.emissiveIntensity = 0.95;
+
+    rig.leftEyeMat.color.setHex(0xffd4d4);
+    rig.leftEyeMat.emissive.setHex(0xff1e1e);
+    rig.leftEyeMat.emissiveIntensity = 2.4;
+    rig.rightEyeMat.color.setHex(0xffd4d4);
+    rig.rightEyeMat.emissive.setHex(0xff1e1e);
+    rig.rightEyeMat.emissiveIntensity = 2.4;
+
+    if (rig.lavaLight) {
+      rig.lavaLight.color.setHex(0xdc2626);
+      rig.lavaLight.intensity = 1.65;
+    }
+  } else if (isLava) {
     rig.furMat.color.setHex(0xd9480f);
     rig.furMat.emissive.setHex(0xc93b08);
     rig.furMat.emissiveIntensity = 0.6;
@@ -860,6 +897,7 @@ export function setGorillaAppearance(rig: GorillaRig, baseColorHex: number, isLa
     rig.rightEyeMat.emissiveIntensity = 1.8;
 
     if (rig.lavaLight) {
+      rig.lavaLight.color.setHex(0xff6b2c);
       rig.lavaLight.intensity = 2.4;
     }
   } else {

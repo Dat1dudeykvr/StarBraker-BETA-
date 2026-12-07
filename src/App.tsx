@@ -20,6 +20,8 @@ const INITIAL_HUD: HudSnapshot = {
   locomotionStyle: 'gorilla_pure',
   mode: 'tag',
   playerIsLava: false,
+  playerCaught: false,
+  shadowHuntWaiting: false,
   survivorsCount: 9,
   totalGorillas: 10,
   roundTimeLeft: 150,
@@ -139,6 +141,11 @@ export default function App() {
     engineRef.current?.setVrUsername(name, true);
   }, []);
 
+  const handleUnlockVrUsername = useCallback(async (passcode: string) => {
+    if (!engineRef.current) return { ok: false, error: 'Engine initializing' };
+    return engineRef.current.unlockVrUsername(passcode);
+  }, []);
+
   const handleToggleShirt = useCallback(() => {
     engineRef.current?.toggleShirtCosmetic();
   }, []);
@@ -205,6 +212,7 @@ export default function App() {
         onJoinRoom={handleJoinRoom}
         onChangeVrUsername={handleChangeVrUsername}
         onLockVrUsername={handleLockVrUsername}
+        onUnlockVrUsername={handleUnlockVrUsername}
         onToggleShirt={handleToggleShirt}
         onToggleBetaBadge={handleToggleBetaBadge}
         onToggleAdminBadge={handleToggleAdminBadge}
