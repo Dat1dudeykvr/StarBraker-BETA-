@@ -660,8 +660,8 @@ export class CanopyGameEngine {
       this.voiceChat.syncPeers(data.players.filter((p) => p.id !== selfId).map((p) => p.id));
       syncRoster(data.players);
 
-      const isTagLike = this.mode === 'tag' || this.mode === 'comp_tag';
-      this.bots.setVisible(isTagLike && this.latestServerBots.length > 0);
+      const hasTagBots = this.mode === 'tag';
+      this.bots.setVisible(hasTagBots && this.latestServerBots.length > 0);
       this.bots.setMonsterVisible(false);
 
       const prevStatus = this.roundStatus;
@@ -729,7 +729,10 @@ export class CanopyGameEngine {
             this.maxRoomPlayers = 10;
             this.latestServerBots = [];
             this.remotePlayers.clearAll();
-            this.startRound(this.mode);
+            this.bots.setVisible(this.mode === 'tag');
+            if (this.mode === 'tag') {
+              this.bots.resetAll(0);
+            }
           }
           this.emitHud();
         },
@@ -799,8 +802,8 @@ export class CanopyGameEngine {
           this.roundTimeLeft = data.roundTimeLeft;
           this.roundWinners = [];
           if (data.monster) this.remoteMonster = data.monster;
-          const isTagLike = data.mode === 'tag' || data.mode === 'comp_tag';
-          this.bots.setVisible(isTagLike && this.latestServerBots.length > 0);
+          const hasTagBots = data.mode === 'tag';
+          this.bots.setVisible(hasTagBots && this.latestServerBots.length > 0);
           this.bots.setMonsterVisible(false);
           this.setBanner(
             data.mode === 'shadow_hunt'
@@ -808,8 +811,8 @@ export class CanopyGameEngine {
                 ? 'SHADOW HUNT — Need 2+ players in room to start! Invite a friend!'
                 : 'SHADOW HUNT Active (3:00 Timer) — Stay Quiet & Beware [A] Light!'
               : data.mode === 'comp_tag'
-                ? 'Switched to Japan Sakura COMP TAG (2:30 Timer · Competitive)!'
-                : 'Switched to Japan Sakura TAG (2:30 Timer)!',
+                ? 'Switched to Japan Sakura COMP TAG (2:30 Timer · Real Players Only)!'
+                : 'Switched to Japan Sakura TAG (2:30 Timer · AI Active)!',
           );
           this.emitHud();
         },
@@ -1002,8 +1005,8 @@ export class CanopyGameEngine {
       mode === 'shadow_hunt'
         ? 'Haunted Labyrinth Shadow Hunt (3:00 Timer) — [A] Right Hand = Light!'
         : mode === 'comp_tag'
-          ? 'Japan Sakura Comp Tag Active (2:30 Timer · Competitive)!'
-          : 'Japan Sakura Tag Active (2:30 Timer)!',
+          ? 'Japan Sakura Comp Tag Active (2:30 Timer · Real Players Only)!'
+          : 'Japan Sakura Tag Active (2:30 Timer · AI Active)!',
     );
     this.emitHud();
   }
@@ -1253,15 +1256,14 @@ export class CanopyGameEngine {
 
     this.bots.setMonsterVisible(false);
     if (!this.mpConnected) {
-      if (mode === 'shadow_hunt') {
-        this.bots.setVisible(false);
-      } else {
+      if (mode === 'tag') {
         this.bots.setVisible(true);
         this.bots.resetAll(0);
+      } else {
+        this.bots.setVisible(false);
       }
     } else {
-      const isTagLike = mode === 'tag' || mode === 'comp_tag';
-      this.bots.setVisible(isTagLike && this.latestServerBots.length > 0);
+      this.bots.setVisible(mode === 'tag' && this.latestServerBots.length > 0);
     }
     this.emitHud();
   }
@@ -1467,17 +1469,17 @@ export class CanopyGameEngine {
   }
 
   private buildMenuState() {
-    const isTagLike = this.mode === 'tag' || this.mode === 'comp_tag';
+    const hasTagBots = this.mode === 'tag';
     const totalStars = this.mpConnected
-      ? 1 + this.remotePlayers.getCount() + (isTagLike ? this.latestServerBots.length : 0)
-      : this.mode === 'shadow_hunt'
-        ? 1
-        : 1 + this.bots.bots.length;
+      ? 1 + this.remotePlayers.getCount() + (hasTagBots ? this.latestServerBots.length : 0)
+      : hasTagBots
+        ? 1 + this.bots.bots.length
+        : 1;
     const survivorsCount = this.mpConnected
       ? this.mpRoster.filter((p) => !p.isLava).length +
-        (isTagLike ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
+        (hasTagBots ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
       : (this.playerIsLava ? 0 : 1) +
-        (isTagLike ? this.bots.bots.filter((b) => !b.isLava).length : 0);
+        (hasTagBots ? this.bots.bots.filter((b) => !b.isLava).length : 0);
     const starsOnline = 1 + this.remotePlayers.getCount();
     const totalOnlinePlayers = this.mpConnected
       ? Math.max(starsOnline, this.totalOnlinePlayers)
@@ -1906,7 +1908,8 @@ export class CanopyGameEngine {
 
     this.bots.setMonsterVisible(false);
     if (!this.mpConnected) {
-      if (this.mode === 'tag' || this.mode === 'comp_tag') {
+      if (this.mode === 'tag') {
+        this.bots.setVisible(true);
         this.bots.update(
           dt,
           this.world,
@@ -1914,11 +1917,16 @@ export class CanopyGameEngine {
           this.playerIsLava,
           this.isVrActive && this.roundStatus === 'active',
           this.locomotion.speed,
-          this.mode === 'comp_tag',
+          false,
         );
         if (this.isVrActive) {
           this.stepTagMode(dt);
         }
+      } else if (this.mode === 'comp_tag') {
+        // Comp Tag has NO AI bots — waits cleanly for 2+ multiplayer players!
+        this.bots.setVisible(false);
+        this.roundStatus = 'active';
+        this.roundTimeLeft = 150;
       } else {
         // Shadow Hunt has NO AI — waits cleanly for 2+ multiplayer players!
         this.bots.setVisible(false);
@@ -1927,7 +1935,7 @@ export class CanopyGameEngine {
         this.shadowHuntWaiting = true;
       }
     } else {
-      if (this.mode === 'tag' || this.mode === 'comp_tag') {
+      if (this.mode === 'tag') {
         this.bots.syncServerBots(this.latestServerBots, dt);
       } else {
         this.bots.setVisible(false);
@@ -1951,20 +1959,20 @@ export class CanopyGameEngine {
     if (this.display3dAccum >= 0.12) {
       this.display3dAccum = 0;
       const alt = this.locomotion.altitude;
-      const isTagLike = this.mode === 'tag' || this.mode === 'comp_tag';
+      const hasTagBots = this.mode === 'tag';
 
       const survivors = this.mpConnected
         ? this.mpRoster.filter((p) => !p.isLava && !p.caught).length +
-          (isTagLike ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
+          (hasTagBots ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
         : (this.playerIsLava || this.playerCaught ? 0 : 1) +
-          (isTagLike ? this.bots.bots.filter((b) => !b.isLava).length : 0);
+          (hasTagBots ? this.bots.bots.filter((b) => !b.isLava).length : 0);
       const total = this.mpConnected
         ? 1 +
           this.remotePlayers.getCount() +
-          (isTagLike ? this.latestServerBots.length : 0)
-        : this.mode === 'shadow_hunt'
-          ? 1
-          : 1 + this.bots.bots.length;
+          (hasTagBots ? this.latestServerBots.length : 0)
+        : hasTagBots
+          ? 1 + this.bots.bots.length
+          : 1;
 
       updateWristWatch(
         this.playerGorilla,
@@ -2024,7 +2032,11 @@ export class CanopyGameEngine {
                 : this.tooLoud
                   ? 'WARNING: TOO LOUD! MONSTER SEES YOU THROUGH WALLS!'
                   : `SURVIVORS ${survivors}/${total} · 3:00 Timer · Hide in Dark Rooms`
-            : `${survivors}/${total} LEFT · 2:30 Timer · Menu Button at Start`,
+            : this.mode === 'comp_tag'
+              ? !this.mpConnected || starsOnline < 2
+                ? `COMP TAG: WAITING FOR 2+ PLAYERS (${starsOnline}/2) · NO AI`
+                : `${survivors}/${total} LEFT · 2:30 Timer · Real Players Only`
+              : `${survivors}/${total} LEFT · 2:30 Timer · AI Active`,
         hintLine: 'Menu Button = RGB & Cosmetics · Start House = Report/Mute · [A] Light',
         playersList,
       });
@@ -2126,19 +2138,19 @@ export class CanopyGameEngine {
 
   private emitHud() {
     const altitude = this.locomotion.altitude;
-    const isTagLike = this.mode === 'tag' || this.mode === 'comp_tag';
+    const hasTagBots = this.mode === 'tag';
     const totalGorillas = this.mpConnected
       ? 1 +
         (this.remotePlayers ? this.remotePlayers.getCount() : 0) +
-        (isTagLike ? this.latestServerBots.length : 0)
-      : this.mode === 'shadow_hunt'
-        ? 1
-        : 1 + this.bots.bots.length;
+        (hasTagBots ? this.latestServerBots.length : 0)
+      : hasTagBots
+        ? 1 + this.bots.bots.length
+        : 1;
     const survivorsCount = this.mpConnected
       ? this.mpRoster.filter((p) => !p.isLava && !p.caught).length +
-        (isTagLike ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
+        (hasTagBots ? this.latestServerBots.filter((b) => !b.isLava).length : 0)
       : (this.playerIsLava || this.playerCaught ? 0 : 1) +
-        (isTagLike ? this.bots.bots.filter((b) => !b.isLava).length : 0);
+        (hasTagBots ? this.bots.bots.filter((b) => !b.isLava).length : 0);
 
     const vrControllersActive =
       (this.trackedLeftHand ? 1 : 0) + (this.trackedRightHand ? 1 : 0);

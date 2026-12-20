@@ -1147,7 +1147,6 @@ export function buildCanopyWorld(
   addBox(0.65, 15.0, 7.6, new THREE.Vector3(pinchRightX, pinchRightGy + 6.0, pinchZ), new THREE.Euler(0, 0, 0), woodMat, 'wood');
   addBox(1.3, 2.4, 8.0, new THREE.Vector3(pinchLeftX - 0.35, pinchLeftGy - 0.2, pinchZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
   addBox(1.3, 2.4, 8.0, new THREE.Vector3(pinchRightX + 0.35, pinchRightGy - 0.2, pinchZ), new THREE.Euler(0, 0, 0), stoneMat, 'stone');
-  addBox(6.6, 0.45, 8.0, new THREE.Vector3((pinchLeftX + pinchRightX) * 0.5, Math.max(pinchLeftGy, pinchRightGy) + 13.6, pinchZ), new THREE.Euler(0, 0, 0), crimsonWoodMat, 'wood');
 
   // 6. East Wall-Run Plank Corridor & Launch Ramp — cleanly grounded with wide spacing!
   const wallEastA_gy = groundHeightAt(34.5, 8.0);

@@ -79,6 +79,7 @@ export class MultiplayerClient {
   private callbacks: MultiplayerCallbacks;
 
   public playerId: string | null = null;
+  public clientId: string;
   public roomId: string;
   public playerName: string;
   public nameLocked = false;
@@ -100,7 +101,23 @@ export class MultiplayerClient {
     this.playerName = initialName;
     this.colorHex = initialColorHex;
     this.callbacks = callbacks;
+    this.clientId = this.getOrCreateClientId();
     this.connect();
+  }
+
+  private getOrCreateClientId(): string {
+    if (typeof window === 'undefined') {
+      return `srv_${Math.random().toString(36).slice(2, 12)}`;
+    }
+    try {
+      const existing = window.sessionStorage.getItem('starbraker_client_id');
+      if (existing && existing.length >= 4) return existing;
+      const created = `cl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      window.sessionStorage.setItem('starbraker_client_id', created);
+      return created;
+    } catch {
+      return `cl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    }
   }
 
   public isConnected(): boolean {
@@ -136,6 +153,7 @@ export class MultiplayerClient {
         }, 10000);
         this.send({
           type: 'room:join',
+          clientId: this.clientId,
           roomId: this.roomId,
           mode: this.preferredMode,
           name: this.playerName,
@@ -363,6 +381,7 @@ export class MultiplayerClient {
     }
     this.send({
       type: 'room:join',
+      clientId: this.clientId,
       roomId: this.roomId,
       mode: this.preferredMode,
       name: this.playerName,

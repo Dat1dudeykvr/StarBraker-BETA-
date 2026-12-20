@@ -45,6 +45,7 @@ interface ServerPlayer {
   lastPoseTime: number;
   speed: number;
   vel: Vec3;
+  clientId?: string;
   socket: WebSocket;
 }
 
@@ -255,6 +256,7 @@ const adminSessions = new Map<string, number>();
 const betaSessions = new Map<string, number>();
 const nameUnlockSessions = new Map<string, number>();
 const socketRefs = new WeakMap<WebSocket, { room: GameRoom | null; playerId: string }>();
+const socketAlive = new WeakMap<WebSocket, boolean>();
 
 let persistedAdminHash: StoredAdminHash | null = null;
 try {
@@ -827,11 +829,16 @@ function sanitizeName(raw: unknown): string {
 function reapDisconnectedPlayers(now: number) {
   for (const room of rooms.values()) {
     for (const [pid, player] of room.players.entries()) {
-      if (now - player.lastHeartbeat > 35_000 || player.socket.readyState !== WebSocket.OPEN) {
+      if (now - player.lastHeartbeat > 22_000 || player.socket.readyState !== WebSocket.OPEN) {
         room.players.delete(pid);
         room.reports.delete(pid);
         const ref = socketRefs.get(player.socket);
         if (ref) ref.room = null;
+        try {
+          player.socket.terminate();
+        } catch {
+          // Ignore terminate error on closed socket
+        }
         broadcastToRoom(room, { type: 'player:left', id: pid });
       }
     }
@@ -1014,14 +1021,18 @@ function getOrCreateRoom(roomId: string): GameRoom {
 }
 
 function getActiveBots(room: GameRoom): ServerBot[] {
-  if (room.mode === 'shadow_hunt') return [];
+  if (room.mode !== 'tag') return [];
   const needed = Math.max(0, Math.min(room.bots.length, TARGET_TAG_TOTAL - room.players.size));
   return room.bots.slice(0, needed);
 }
 
 function sendJson(socket: WebSocket, payload: unknown) {
   if (socket.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify(payload));
+    try {
+      socket.send(JSON.stringify(payload));
+    } catch {
+      // Ignore write error on closing socket
+    }
   }
 }
 
@@ -1030,7 +1041,11 @@ function broadcastToRoom(room: GameRoom, payload: unknown, excludeId?: string) {
   for (const player of room.players.values()) {
     if (excludeId && player.id === excludeId) continue;
     if (player.socket.readyState === WebSocket.OPEN) {
-      player.socket.send(raw);
+      try {
+        player.socket.send(raw);
+      } catch {
+        // Ignore write error so one broken client never disrupts the room loop
+      }
     }
   }
 }
@@ -1111,7 +1126,7 @@ function startModeRound(room: GameRoom, mode: GameMode, now: number) {
     p.flashlightOn = false;
   });
 
-  if (mode === 'tag' || mode === 'comp_tag') {
+  if (mode === 'tag') {
     const activeBots = getActiveBots(room);
     activeBots.forEach((b) => {
       b.isLava = false;
@@ -1121,6 +1136,12 @@ function startModeRound(room: GameRoom, mode: GameMode, now: number) {
       // Solo human starts as runner, 1st AI starts as Lava
       activeBots[0].isLava = true;
     } else if (list.length >= 2) {
+      const starter = list[Math.floor(Math.random() * list.length)];
+      starter.isLava = true;
+    }
+  } else if (mode === 'comp_tag') {
+    // Comp Tag has NO AI bots — requires 2+ real players for a live round
+    if (list.length >= 2) {
       const starter = list[Math.floor(Math.random() * list.length)];
       starter.isLava = true;
     }
@@ -1173,6 +1194,38 @@ function syncShadowHuntPlayerCount(room: GameRoom, now: number) {
   }
 }
 
+function syncCompTagPlayerCount(room: GameRoom, now: number) {
+  if (room.mode !== 'comp_tag') return;
+  const list = Array.from(room.players.values());
+  if (list.length < 2) {
+    room.roundStatus = 'active';
+    room.roundEndsAt = now + ROUND_DURATION_MS;
+    room.roundResetAt = 0;
+    room.roundWinners = [];
+    for (const p of list) {
+      p.isLava = false;
+    }
+    return;
+  }
+
+  if (!list.some((p) => p.isLava)) {
+    startModeRound(room, 'comp_tag', now);
+    const starter = list.find((p) => p.isLava);
+    broadcastToRoom(room, {
+      type: 'room:round_reset',
+      mode: room.mode,
+      roundStatus: room.roundStatus,
+      roundTimeLeft: ROUND_DURATION_MS / 1000,
+    });
+    if (starter) {
+      broadcastToRoom(room, {
+        type: 'room:notice',
+        message: `${starter.name} is IT in Comp Tag! 2:30 Timer started!`,
+      });
+    }
+  }
+}
+
 function leaveCurrentRoom(socketRoomRef: { room: GameRoom | null; playerId: string }) {
   const { room, playerId } = socketRoomRef;
   if (!room) return;
@@ -1186,6 +1239,7 @@ function leaveCurrentRoom(socketRoomRef: { room: GameRoom | null; playerId: stri
     rooms.delete(room.id);
   } else {
     syncShadowHuntPlayerCount(room, Date.now());
+    syncCompTagPlayerCount(room, Date.now());
   }
   socketRoomRef.room = null;
 }
@@ -1327,6 +1381,24 @@ async function main() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    app.get('/api/download-source', (_req, res) => {
+      const zipFile = path.resolve('starbraker-vr-source.zip');
+      if (!fs.existsSync(zipFile)) {
+        res.status(404).json({ error: 'Source zip not found.' });
+        return;
+      }
+      res.download(zipFile, 'starbraker-vr-source.zip');
+    });
+
+    app.get('/api/download-code', (_req, res) => {
+      const zipFile = path.resolve('starbraker-vr-code.zip');
+      if (!fs.existsSync(zipFile)) {
+        res.status(404).json({ error: 'Code zip not found.' });
+        return;
+      }
+      res.download(zipFile, 'starbraker-vr-code.zip');
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
@@ -1353,6 +1425,33 @@ async function main() {
     maxPayload: 32768,
   });
 
+  wss.on('error', () => {
+    // Keep server alive on transient WS server errors
+  });
+
+  // Server-side WebSocket ping keepalive prevents proxy idle disconnects & evicts dead sockets fast
+  const wsPingInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      if (socketAlive.get(client) === false) {
+        const staleRef = socketRefs.get(client);
+        if (staleRef) leaveCurrentRoom(staleRef);
+        try {
+          client.terminate();
+        } catch {
+          // Ignore terminate failure
+        }
+        continue;
+      }
+      socketAlive.set(client, false);
+      try {
+        client.ping();
+      } catch {
+        // Ignore ping failure
+      }
+    }
+  }, 10_000);
+  wss.on('close', () => clearInterval(wsPingInterval));
+
   wss.on('connection', (socket) => {
     const playerId = crypto.randomUUID().slice(0, 8);
     const socketRef: { room: GameRoom | null; playerId: string } = {
@@ -1360,8 +1459,18 @@ async function main() {
       playerId,
     };
     socketRefs.set(socket, socketRef);
+    socketAlive.set(socket, true);
+
+    socket.on('pong', () => {
+      socketAlive.set(socket, true);
+      if (socketRef.room) {
+        const p = socketRef.room.players.get(playerId);
+        if (p) p.lastHeartbeat = Date.now();
+      }
+    });
 
     socket.on('message', (data) => {
+      socketAlive.set(socket, true);
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(data.toString()) as Record<string, unknown>;
@@ -1405,6 +1514,34 @@ async function main() {
             message: `Room ${room.id} is full (${roomMax}/${roomMax} Stars max)`,
           });
           return;
+        }
+
+        const clientId =
+          typeof msg.clientId === 'string' && msg.clientId.length >= 4 && msg.clientId.length <= 64
+            ? msg.clientId
+            : undefined;
+
+        // If the same tab/headset reconnects quickly, clean up its previous stale socket first
+        if (clientId) {
+          for (const r of rooms.values()) {
+            for (const [oldPid, oldPlayer] of r.players.entries()) {
+              if (oldPid !== playerId && oldPlayer.clientId === clientId) {
+                const oldRef = socketRefs.get(oldPlayer.socket);
+                if (oldRef) oldRef.room = null;
+                r.players.delete(oldPid);
+                r.reports.delete(oldPid);
+                broadcastToRoom(r, { type: 'player:left', id: oldPid });
+                try {
+                  oldPlayer.socket.terminate();
+                } catch {
+                  // Ignore terminate failure
+                }
+              }
+            }
+            if (r.players.size === 0 && r.id !== roomId) {
+              rooms.delete(r.id);
+            }
+          }
         }
 
         const existingPlayer = room.players.get(playerId);
@@ -1460,12 +1597,13 @@ async function main() {
             lastPoseTime: now,
             speed: 0,
             vel: { x: 0, y: 0, z: 0 },
+            clientId,
             socket,
           };
           room.players.set(playerId, player);
           socketRef.room = room;
 
-          if (room.mode === 'tag' || room.mode === 'comp_tag') {
+          if (room.mode === 'tag') {
             const activeBots = getActiveBots(room);
             const anyLava =
               Array.from(room.players.values()).some((p) => p.isLava) ||
@@ -1486,6 +1624,8 @@ async function main() {
           );
           if (room.mode === 'shadow_hunt') {
             syncShadowHuntPlayerCount(room, now);
+          } else if (room.mode === 'comp_tag') {
+            syncCompTagPlayerCount(room, now);
           }
         } else {
           if (!player.nameLocked) {
@@ -1602,7 +1742,7 @@ async function main() {
             sendJson(socket, { type: 'room:error', message: check.error });
           } else {
             player.name = check.name;
-            if (msg.nameLocked) player.nameLocked = true;
+            if (msg.lockName || msg.nameLocked) player.nameLocked = true;
           }
         }
         if (msg.colorHex !== undefined) player.colorHex = sanitizeColor(msg.colorHex);
@@ -1672,6 +1812,7 @@ async function main() {
             message: `${target.name} was removed from Room ${room.id} after reports.`,
           });
           syncShadowHuntPlayerCount(room, now);
+          syncCompTagPlayerCount(room, now);
         } else {
           sendJson(socket, {
             type: 'room:notice',
@@ -1713,6 +1854,7 @@ async function main() {
           message: `AdMiN ${player.name} ${action === 'ban' ? 'banned' : 'kicked'} ${target.name}!`,
         });
         syncShadowHuntPlayerCount(room, now);
+        syncCompTagPlayerCount(room, now);
         return;
       }
 
@@ -1786,8 +1928,16 @@ async function main() {
 
       if (room.mode === 'tag' || room.mode === 'comp_tag') {
         const isComp = room.mode === 'comp_tag';
-        if (room.roundStatus === 'active') {
-          // Ensure at least 1 Lava Star exists across humans + active bots
+        if (isComp && players.length < 2) {
+          room.roundStatus = 'active';
+          room.roundEndsAt = now + ROUND_DURATION_MS;
+          room.roundResetAt = 0;
+          room.roundWinners = [];
+          for (const p of players) {
+            p.isLava = false;
+          }
+        } else if (room.roundStatus === 'active') {
+          // Ensure at least 1 Lava Star exists across humans + active bots (tag mode only)
           const lavaTotal =
             players.filter((p) => p.isLava).length + activeBots.filter((b) => b.isLava).length;
           if (lavaTotal === 0) {
