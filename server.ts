@@ -1381,24 +1381,6 @@ async function main() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
-    app.get('/api/download-source', (_req, res) => {
-      const zipFile = path.resolve('starbraker-vr-source.zip');
-      if (!fs.existsSync(zipFile)) {
-        res.status(404).json({ error: 'Source zip not found.' });
-        return;
-      }
-      res.download(zipFile, 'starbraker-vr-source.zip');
-    });
-
-    app.get('/api/download-code', (_req, res) => {
-      const zipFile = path.resolve('starbraker-vr-code.zip');
-      if (!fs.existsSync(zipFile)) {
-        res.status(404).json({ error: 'Code zip not found.' });
-        return;
-      }
-      res.download(zipFile, 'starbraker-vr-code.zip');
-    });
-
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
