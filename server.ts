@@ -4,6 +4,12 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
+import type { RawData } from 'ws';
+
+// `npm start` passes --production so the built game in /dist is served even if the host forgot to set NODE_ENV
+if (process.argv.includes('--production')) {
+  process.env.NODE_ENV = 'production';
+}
 
 type GameMode = 'tag' | 'comp_tag' | 'shadow_hunt';
 type RoundStatus = 'active' | 'lava_win' | 'survivors_win';
@@ -62,6 +68,8 @@ interface ServerBot {
   tagCooldownUntil: number;
   lastProgressPos: Vec3;
   stuckTicks: number;
+  /** the star an IT bot is currently chasing (kept unless someone clearly closer appears) */
+  targetId: string | null;
 }
 
 interface ServerMonster {
@@ -90,6 +98,8 @@ interface GameRoom {
   roundStatus: RoundStatus;
   roundEndsAt: number;
   roundResetAt: number;
+  /** seconds that were left when the round ended (the clock freezes there instead of running on) */
+  roundFrozenLeftSec: number;
   roundWinners: string[];
   players: Map<string, ServerPlayer>;
   bots: ServerBot[];
@@ -108,6 +118,7 @@ const PORT = Number(process.env.PORT || 3000);
 const ROUND_DURATION_MS = 150_000; // 2:30 for Tag & Comp Tag
 const SHADOW_HUNT_ROUND_DURATION_MS = 180_000; // 3:00 for Shadow Hunt
 const ROUND_RESET_DELAY_MS = 5_000;
+const ROUND_START_GRACE_MS = 3_000; // head start: nobody can be tagged (or tag) for the first seconds of a round
 const TICK_MS = 50; // 20 Hz server tick
 const MAX_TAG_PLAYERS = 10;
 const MAX_SHADOW_HUNT_PLAYERS = 10;
@@ -531,7 +542,11 @@ function resolveCircleAgainstShadowWalls(pos: Vec3, radius: number): boolean {
   return hitAny;
 }
 
-function resolveBotTagObstacles(bot: ServerBot, radius: number): { hitWall: boolean; nx: number; nz: number } {
+function resolveBotTagObstacles(
+  bot: ServerBot,
+  radius: number,
+): { hitWall: boolean; nx: number; nz: number; ceiling: BoxObstacle | null } {
+  let ceiling: BoxObstacle | null = null;
   let hitWall = false;
   let lastNx = 0;
   let lastNz = 0;
@@ -565,6 +580,8 @@ function resolveBotTagObstacles(bot: ServerBot, radius: number): { hitWall: bool
           hitWall = true;
           lastNx = nx;
           lastNz = nz;
+        } else if (ny < 0) {
+          ceiling = b;
         }
       } else {
         bot.pos.y = b.maxY + radius;
@@ -599,7 +616,78 @@ function resolveBotTagObstacles(bot: ServerBot, radius: number): { hitWall: bool
     }
   }
 
-  return { hitWall, nx: lastNx, nz: lastNz };
+  return { hitWall, nx: lastNx, nz: lastNz, ceiling };
+}
+
+/** True if a bot-sized body at (x, z) around height y would be inside a solid. */
+function blockedAtXZ(x: number, y: number, z: number, radius: number): boolean {
+  for (const b of TAG_OBSTACLE_BOXES) {
+    if (y + 1.0 < b.minY || y - 1.0 > b.maxY) continue;
+    if (x > b.minX - radius && x < b.maxX + radius && z > b.minZ - radius && z < b.maxZ + radius) {
+      return true;
+    }
+  }
+  for (const c of TAG_OBSTACLE_CYLS) {
+    if (y + 1.0 < c.minY || y - 1.0 > c.maxY) continue;
+    const r = Math.max(c.radiusBottom, c.radiusTop) + radius;
+    if ((x - c.x) * (x - c.x) + (z - c.z) * (z - c.z) < r * r) return true;
+  }
+  return false;
+}
+
+/**
+ * Where should a runner bot head? Looks in 16 directions and picks the one that gets furthest from every
+ * nearby IT star without running into the map rim or a solid. (Before, they ran in a straight line directly
+ * away, straight into walls and the edge of the map.)
+ */
+function pickFleePoint(bot: ServerBot, hunters: Vec3[]): Vec3 {
+  const DIRECTIONS = 16;
+  const LOOK = 11;
+  const speed = Math.hypot(bot.vel.x, bot.vel.z);
+  const headX = speed > 1 ? bot.vel.x / speed : 0;
+  const headZ = speed > 1 ? bot.vel.z / speed : 0;
+  let bestScore = -Infinity;
+  let best: Vec3 = { ...bot.pos };
+
+  for (let k = 0; k < DIRECTIONS; k++) {
+    const angle = (k / DIRECTIONS) * Math.PI * 2;
+    const dx = Math.cos(angle);
+    const dz = Math.sin(angle);
+    const px = bot.pos.x + dx * LOOK;
+    const pz = bot.pos.z + dz * LOOK;
+
+    let nearestAfter = 40;
+    let score = 0;
+    for (const h of hunters) {
+      nearestAfter = Math.min(nearestAfter, Math.hypot(px - h.x, pz - h.z));
+      const hx = h.x - bot.pos.x;
+      const hz = h.z - bot.pos.z;
+      const hd = Math.hypot(hx, hz) || 1;
+      const toward = (dx * hx + dz * hz) / hd; // 1 = running straight at this hunter
+      if (toward > 0.3) score -= (toward - 0.3) * 4 * Math.min(1, 14 / hd);
+    }
+    score += nearestAfter * 0.14;
+
+    const rim = Math.hypot(px, pz);
+    if (rim > 48) score -= (rim - 48) * 0.35;
+    score -= (rim / 60) * 0.6;
+
+    if (blockedAtXZ(bot.pos.x + dx * LOOK * 0.45, bot.pos.y, bot.pos.z + dz * LOOK * 0.45, 0.6)) score -= 4;
+    if (blockedAtXZ(px, bot.pos.y, pz, 0.6)) score -= 6;
+
+    score += (dx * headX + dz * headZ) * 0.7; // momentum, so they don't jitter between directions
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = { x: px, y: bot.pos.y, z: pz };
+    }
+  }
+  return best;
+}
+
+// The Start Hub is a 9m-high stump house with a single doorway on its south side
+function onStartHub(p: Vec3): boolean {
+  return p.y > 9.35 && p.x > -6 && p.x < 6 && p.z > 51 && p.z < 62;
 }
 
 function sakuraGroundHeight(x: number, z: number): number {
@@ -975,6 +1063,7 @@ function createInitialBots(): ServerBot[] {
     tagCooldownUntil: 0,
     lastProgressPos: { ...b.spawn },
     stuckTicks: 0,
+    targetId: null,
   }));
 }
 
@@ -1002,6 +1091,7 @@ function getOrCreateRoom(roomId: string): GameRoom {
       roundStatus: 'active',
       roundEndsAt: Date.now() + ROUND_DURATION_MS,
       roundResetAt: 0,
+      roundFrozenLeftSec: 0,
       roundWinners: [],
       players: new Map(),
       bots: createInitialBots(),
@@ -1050,25 +1140,29 @@ function broadcastToRoom(room: GameRoom, payload: unknown, excludeId?: string) {
   }
 }
 
+// Positions are rounded to the millimetre: smaller packets (state is sent 20x a second to every player)
+const r3 = (n: number) => Math.round(n * 1000) / 1000;
+const v3 = (v: Vec3): Vec3 => ({ x: r3(v.x), y: r3(v.y), z: r3(v.z) });
+
 function serializePlayer(p: ServerPlayer) {
   return {
     id: p.id,
     name: p.name,
     colorHex: p.colorHex,
-    pos: p.pos,
-    yaw: p.yaw,
-    headPitch: p.headPitch,
-    headRoll: p.headRoll,
-    leftHand: p.leftHand,
-    rightHand: p.rightHand,
-    rightHandDir: p.rightHandDir,
+    pos: v3(p.pos),
+    yaw: r3(p.yaw),
+    headPitch: r3(p.headPitch),
+    headRoll: r3(p.headRoll),
+    leftHand: v3(p.leftHand),
+    rightHand: v3(p.rightHand),
+    rightHandDir: v3(p.rightHandDir),
     flashlightOn: p.flashlightOn,
     isLava: p.isLava,
     caught: p.caught,
     tagsCount: p.tagsCount,
     micEnabled: p.micEnabled,
     speaking: p.speaking,
-    loudness: p.loudness,
+    loudness: r3(p.loudness),
     shirt: p.shirt,
     badge: p.badge,
     betaBadge: p.betaBadge,
@@ -1081,8 +1175,8 @@ function serializeBot(b: ServerBot) {
     id: b.id,
     name: b.name,
     colorHex: b.colorHex,
-    pos: b.pos,
-    yaw: b.yaw,
+    pos: v3(b.pos),
+    yaw: r3(b.yaw),
     isLava: b.isLava,
   };
 }
@@ -1108,11 +1202,37 @@ function distSq(a: Vec3, b: Vec3): number {
   return dx * dx + dy * dy + dz * dz;
 }
 
+/** Seconds left on the round clock. Frozen at the moment the round ended (it used to keep counting down). */
+function roundTimeLeftSec(room: GameRoom, now: number): number {
+  return room.roundStatus === 'active'
+    ? Math.max(0, (room.roundEndsAt - now) / 1000)
+    : room.roundFrozenLeftSec;
+}
+
+/** Seconds until the next round starts (0 while a round is running). */
+function nextRoundInSec(room: GameRoom, now: number): number {
+  return room.roundStatus === 'active' ? 0 : Math.max(0, (room.roundResetAt - now) / 1000);
+}
+
+function endRound(
+  room: GameRoom,
+  status: 'lava_win' | 'survivors_win',
+  winners: string[],
+  now: number,
+) {
+  room.roundFrozenLeftSec =
+    status === 'survivors_win' ? 0 : Math.max(0, (room.roundEndsAt - now) / 1000);
+  room.roundStatus = status;
+  room.roundWinners = winners;
+  room.roundResetAt = now + ROUND_RESET_DELAY_MS;
+}
+
 function startModeRound(room: GameRoom, mode: GameMode, now: number) {
   room.mode = mode;
   room.roundStatus = 'active';
   room.roundEndsAt = now + getRoundDurationMs(mode);
   room.roundResetAt = 0;
+  room.roundFrozenLeftSec = 0;
   room.roundWinners = [];
   room.monster = createInitialMonster();
   room.bots = createInitialBots();
@@ -1122,7 +1242,7 @@ function startModeRound(room: GameRoom, mode: GameMode, now: number) {
     p.isLava = false;
     p.caught = false;
     p.tagsCount = 0;
-    p.tagCooldownUntil = now + 1000;
+    p.tagCooldownUntil = now + ROUND_START_GRACE_MS;
     p.flashlightOn = false;
   });
 
@@ -1130,7 +1250,7 @@ function startModeRound(room: GameRoom, mode: GameMode, now: number) {
     const activeBots = getActiveBots(room);
     activeBots.forEach((b) => {
       b.isLava = false;
-      b.tagCooldownUntil = now + 1000;
+      b.tagCooldownUntil = now + ROUND_START_GRACE_MS;
     });
     if (activeBots.length > 0 && list.length <= 1) {
       // Solo human starts as runner, 1st AI starts as Lava
@@ -1451,7 +1571,7 @@ async function main() {
       }
     });
 
-    socket.on('message', (data) => {
+    const onClientMessage = (data: RawData) => {
       socketAlive.set(socket, true);
       let msg: Record<string, unknown>;
       try {
@@ -1468,6 +1588,7 @@ async function main() {
           const p = socketRef.room.players.get(playerId);
           if (p) p.lastHeartbeat = now;
         }
+        sendJson(socket, { type: 'pong' });
         return;
       }
 
@@ -1631,7 +1752,8 @@ async function main() {
           totalOnlinePlayers: getTotalPlayersOnline(),
           mode: room.mode,
           roundStatus: room.roundStatus,
-          roundTimeLeft: Math.max(0, (room.roundEndsAt - now) / 1000),
+          roundTimeLeft: roundTimeLeftSec(room, now),
+          nextRoundIn: nextRoundInSec(room, now),
           roundWinners: room.roundWinners,
           shadowHuntWaiting: isShadowHuntWaiting(room),
           players: Array.from(room.players.values()).map(serializePlayer),
@@ -1879,6 +2001,15 @@ async function main() {
           monster: serializeMonster(room),
         });
       }
+    };
+
+    socket.on('message', (data) => {
+      // One malformed/unexpected message must never be able to take the whole server down
+      try {
+        onClientMessage(data);
+      } catch (err) {
+        console.error('[ws] message handler error:', err);
+      }
     });
 
     socket.on('close', () => {
@@ -1897,9 +2028,14 @@ async function main() {
     const now = Date.now();
     const dt = TICK_MS / 1000;
 
-    reapDisconnectedPlayers(now);
+    try {
+      reapDisconnectedPlayers(now);
+    } catch (err) {
+      console.error('[tick] reap error:', err);
+    }
 
-    for (const room of rooms.values()) {
+    for (const room of Array.from(rooms.values())) {
+      try {
       if (room.players.size === 0) {
         rooms.delete(room.id);
         continue;
@@ -1992,31 +2128,52 @@ async function main() {
             const bot = activeBots[i];
             let goalPos: Vec3 | null = null;
             let flee = false;
+            // Height of the star an IT bot is hunting: if they're up high, the bot climbs after them
+            let chaseY: number | null = null;
 
             if (bot.isLava) {
-              let bestD = Infinity;
-              let targetVel: Vec3 = { x: 0, y: 0, z: 0 };
+              const prey: { id: string; pos: Vec3; vel: Vec3 }[] = [];
               for (const p of players) {
-                if (p.isLava) continue;
-                const d = distSq(bot.pos, p.pos);
-                if (d < bestD) {
-                  bestD = d;
-                  goalPos = p.pos;
-                  targetVel = p.vel;
+                if (!p.isLava) prey.push({ id: p.id, pos: p.pos, vel: p.vel });
+              }
+              for (const other of activeBots) {
+                if (other !== bot && !other.isLava) {
+                  prey.push({ id: other.id, pos: other.pos, vel: other.vel });
                 }
               }
-              for (let j = 0; j < activeBots.length; j++) {
-                if (i === j || activeBots[j].isLava) continue;
-                const d = distSq(bot.pos, activeBots[j].pos);
+              let best: (typeof prey)[number] | null = null;
+              let bestD = Infinity;
+              for (const candidate of prey) {
+                const d = distSq(bot.pos, candidate.pos);
                 if (d < bestD) {
                   bestD = d;
-                  goalPos = activeBots[j].pos;
-                  targetVel = activeBots[j].vel;
+                  best = candidate;
                 }
               }
-              if (goalPos) {
+              // Stick with the current target unless another is clearly closer (stops zig-zag dithering)
+              const kept = prey.find((c) => c.id === bot.targetId);
+              if (kept && distSq(bot.pos, kept.pos) < bestD * 1.5) {
+                best = kept;
+                bestD = distSq(bot.pos, kept.pos);
+              }
+              bot.targetId = best ? best.id : null;
+
+              if (best) {
+                goalPos = best.pos;
+                chaseY = best.pos.y;
+                const targetVel = best.vel;
                 const distVal = Math.sqrt(bestD);
-                if (
+                if (onStartHub(best.pos) && !onStartHub(bot.pos)) {
+                  // Route up to the hub: walk round to the foot of the doorway, then climb up and go in
+                  const belowDeck = bot.pos.y < 9.3;
+                  const atDoorFoot = bot.pos.z < 51.2 && Math.abs(bot.pos.x) < 2.8;
+                  if (belowDeck && !atDoorFoot) {
+                    goalPos = { x: 0, y: bot.pos.y, z: 47 };
+                    chaseY = null;
+                  } else {
+                    goalPos = { x: Math.max(-1.5, Math.min(1.5, best.pos.x)), y: best.pos.y, z: 53.5 };
+                  }
+                } else if (
                   lavaBotCount >= 2 &&
                   i % 2 === 1 &&
                   hottestPerchScore > 0.8 &&
@@ -2025,53 +2182,44 @@ async function main() {
                 ) {
                   const hotPerch = TAG_PERCHES[hottestPerchIdx];
                   goalPos = {
-                    x: goalPos.x * 0.58 + hotPerch.x * 0.42,
-                    y: goalPos.y * 0.58 + hotPerch.y * 0.42,
-                    z: goalPos.z * 0.58 + hotPerch.z * 0.42,
+                    x: best.pos.x * 0.58 + hotPerch.x * 0.42,
+                    y: best.pos.y * 0.58 + hotPerch.y * 0.42,
+                    z: best.pos.z * 0.58 + hotPerch.z * 0.42,
                   };
                 } else {
                   const leadSec = Math.min(0.65, distVal * 0.055);
-                  const rx = goalPos.x - bot.pos.x;
-                  const rz = goalPos.z - bot.pos.z;
+                  const rx = best.pos.x - bot.pos.x;
+                  const rz = best.pos.z - bot.pos.z;
                   const lenR = Math.max(1, Math.hypot(rx, rz));
                   const latScale =
                     distVal < 11.0 ? room.aiMemory.jukeBias * 1.45 * (1 - distVal / 11.0) : 0;
                   goalPos = {
-                    x: goalPos.x + targetVel.x * leadSec + (-rz / lenR) * latScale,
-                    y: goalPos.y,
-                    z: goalPos.z + targetVel.z * leadSec + (rx / lenR) * latScale,
+                    x: best.pos.x + targetVel.x * leadSec + (-rz / lenR) * latScale,
+                    y: best.pos.y,
+                    z: best.pos.z + targetVel.z * leadSec + (rx / lenR) * latScale,
                   };
                 }
               }
             } else {
-              let threat: Vec3 | null = null;
+              bot.targetId = null;
+              const hunters: Vec3[] = [];
               let bestD = Infinity;
-              for (const p of players) {
-                if (!p.isLava) continue;
-                const d = distSq(bot.pos, p.pos);
-                if (d < bestD) {
-                  bestD = d;
-                  threat = p.pos;
-                }
+              const consider = [
+                ...players.filter((p) => p.isLava).map((p) => p.pos),
+                ...activeBots.filter((o) => o !== bot && o.isLava).map((o) => o.pos),
+              ];
+              for (const hunter of consider) {
+                const d = distSq(bot.pos, hunter);
+                if (d < bestD) bestD = d;
+                if (d < 400) hunters.push(hunter);
               }
-              for (let j = 0; j < activeBots.length; j++) {
-                if (i === j || !activeBots[j].isLava) continue;
-                const d = distSq(bot.pos, activeBots[j].pos);
-                if (d < bestD) {
-                  bestD = d;
-                  threat = activeBots[j].pos;
-                }
-              }
-              if (threat && bestD < 256) {
+              if (bestD < 256) {
                 flee = true;
-                goalPos = {
-                  x: bot.pos.x + (bot.pos.x - threat.x),
-                  y: bot.pos.y,
-                  z: bot.pos.z + (bot.pos.z - threat.z),
-                };
+                goalPos = pickFleePoint(bot, hunters);
               } else {
                 const perch = TAG_PERCHES[bot.perchIndex % TAG_PERCHES.length];
-                if (distSq(bot.pos, perch) < 9.0) {
+                // Horizontal distance: bots stand underneath high perches, so height must not count here
+                if (Math.hypot(bot.pos.x - perch.x, bot.pos.z - perch.z) < 4.0) {
                   let nextIdx = (bot.perchIndex + 1 + i) % TAG_PERCHES.length;
                   let bestScore = -Infinity;
                   for (let pIdx = 0; pIdx < TAG_PERCHES.length; pIdx++) {
@@ -2094,18 +2242,47 @@ async function main() {
             if (goalPos) {
               let dx = goalPos.x - bot.pos.x;
               let dz = goalPos.z - bot.pos.z;
-              if (Math.hypot(bot.pos.x, bot.pos.z) > 54) {
-                dx -= bot.pos.x * 0.25;
-                dz -= bot.pos.z * 0.25;
+              // Runners drift back from the rim so they can't get pinned there. IT bots don't, or they
+              // could never reach a star hiding out at the edge.
+              const rim = Math.hypot(bot.pos.x, bot.pos.z);
+              if (!bot.isLava && rim > 48) {
+                const pull = Math.min(1, (rim - 48) / 9) * Math.max(Math.hypot(dx, dz), 4) * 0.8;
+                dx -= (bot.pos.x / rim) * pull;
+                dz -= (bot.pos.z / rim) * pull;
               }
               const len = Math.hypot(dx, dz);
               if (len > 0.1) {
-                bot.yaw = Math.atan2(-dx, -dz);
+                let ux = dx / len;
+                let uz = dz / len;
+                // Personal space so the bot bodies don't pile up inside each other
+                for (const other of activeBots) {
+                  if (other === bot || Math.abs(bot.pos.y - other.pos.y) > 1.5) continue;
+                  const ox = bot.pos.x - other.pos.x;
+                  const oz = bot.pos.z - other.pos.z;
+                  const d = Math.hypot(ox, oz);
+                  if (d > 0.01 && d < 1.5) {
+                    const push = ((1.5 - d) / 1.5) * 1.1;
+                    ux += (ox / d) * push;
+                    uz += (oz / d) * push;
+                  }
+                }
+                const ul = Math.hypot(ux, uz) || 1;
+                ux /= ul;
+                uz /= ul;
+                bot.yaw = Math.atan2(-ux, -uz);
                 const spd = bot.isLava ? aiTagSpeed : flee ? aiTagSpeed * 0.96 : aiTagSpeed * 0.86;
-                bot.vel.x = (dx / len) * spd;
-                bot.vel.z = (dz / len) * spd;
+                bot.vel.x = ux * spd;
+                bot.vel.z = uz * spd;
               }
             }
+
+            const wantsClimb =
+              bot.isLava &&
+              chaseY !== null &&
+              goalPos !== null &&
+              chaseY - bot.pos.y > 1.4 &&
+              Math.hypot(goalPos.x - bot.pos.x, goalPos.z - bot.pos.z) < 14;
+            let climbing = false;
 
             bot.vel.y -= 15.2 * dt;
             bot.hopTimer -= dt;
@@ -2122,12 +2299,21 @@ async function main() {
               bot.pos.y += bot.vel.y * subDt;
               bot.pos.z += bot.vel.z * subDt;
               const obs = resolveBotTagObstacles(bot, 0.42);
+              if (wantsClimb && obs.ceiling && obs.ceiling.maxY - obs.ceiling.minY <= 1.0) {
+                // Head under a thin ledge while climbing: pull up over it
+                bot.pos.y = obs.ceiling.maxY + 0.42;
+                bot.vel.y = 0;
+              }
               if (obs.hitWall) {
-                const side = i % 2 === 0 ? 1 : -1;
-                const tx = -obs.nz * side;
-                const tz = obs.nx * side;
-                bot.vel.x = tx * aiTagSpeed * 0.84 + obs.nx * 1.1;
-                bot.vel.z = tz * aiTagSpeed * 0.84 + obs.nz * 1.1;
+                if (wantsClimb) {
+                  climbing = true; // press against the trunk/wall and go up instead of sliding round
+                } else {
+                  const side = i % 2 === 0 ? 1 : -1;
+                  const tx = -obs.nz * side;
+                  const tz = obs.nx * side;
+                  bot.vel.x = tx * aiTagSpeed * 0.84 + obs.nx * 1.1;
+                  bot.vel.z = tz * aiTagSpeed * 0.84 + obs.nz * 1.1;
+                }
               }
               const gh = sakuraGroundHeight(bot.pos.x, bot.pos.z) + 0.42;
               if (bot.pos.y < gh) {
@@ -2135,12 +2321,18 @@ async function main() {
                 bot.vel.y = 0;
               }
             }
+            if (climbing) {
+              bot.vel.y = Math.max(bot.vel.y, 4.8);
+            }
 
-            // Anti-stuck recovery if trapped on geometry/trunks
+            // Anti-stuck recovery if trapped on geometry/trunks (climbing is progress, not being stuck)
             const movedSq =
               (bot.pos.x - bot.lastProgressPos.x) * (bot.pos.x - bot.lastProgressPos.x) +
               (bot.pos.z - bot.lastProgressPos.z) * (bot.pos.z - bot.lastProgressPos.z);
-            if (movedSq < 0.008) {
+            if (climbing) {
+              bot.stuckTicks = 0;
+              bot.lastProgressPos = { ...bot.pos };
+            } else if (movedSq < 0.008) {
               bot.stuckTicks += 1;
               if (bot.stuckTicks >= 10) {
                 bot.stuckTicks = 0;
@@ -2245,16 +2437,16 @@ async function main() {
           const survivingBots = activeBots.filter((b) => !b.isLava);
           const survivors = survivingHumans.length + survivingBots.length;
           if (survivors === 0) {
-            room.roundStatus = 'lava_win';
-            room.roundWinners = [];
-            room.roundResetAt = now + ROUND_RESET_DELAY_MS;
+            endRound(room, 'lava_win', [], now);
           } else if (now >= room.roundEndsAt) {
-            room.roundStatus = 'survivors_win';
-            room.roundWinners =
+            endRound(
+              room,
+              'survivors_win',
               survivingHumans.length > 0
                 ? survivingHumans.map((p) => p.name)
-                : survivingBots.map((b) => b.name);
-            room.roundResetAt = now + ROUND_RESET_DELAY_MS;
+                : survivingBots.map((b) => b.name),
+              now,
+            );
           }
         } else if (now >= room.roundResetAt) {
           startModeRound(room, room.mode, now);
@@ -2314,13 +2506,9 @@ async function main() {
 
           const aliveSurvivors = players.filter((p) => !p.isLava && !p.caught);
           if (aliveSurvivors.length === 0) {
-            room.roundStatus = 'lava_win';
-            room.roundWinners = monsterPlayer ? [monsterPlayer.name] : [];
-            room.roundResetAt = now + ROUND_RESET_DELAY_MS;
+            endRound(room, 'lava_win', monsterPlayer ? [monsterPlayer.name] : [], now);
           } else if (now >= room.roundEndsAt) {
-            room.roundStatus = 'survivors_win';
-            room.roundWinners = aliveSurvivors.map((p) => p.name);
-            room.roundResetAt = now + ROUND_RESET_DELAY_MS;
+            endRound(room, 'survivors_win', aliveSurvivors.map((p) => p.name), now);
           }
         } else if (now >= room.roundResetAt) {
           startModeRound(room, 'shadow_hunt', now);
@@ -2340,13 +2528,18 @@ async function main() {
         maxPlayers: getMaxPlayersForRoom(room),
         totalOnlinePlayers: getTotalPlayersOnline(),
         roundStatus: room.roundStatus,
-        roundTimeLeft: Math.max(0, (room.roundEndsAt - now) / 1000),
+        roundTimeLeft: roundTimeLeftSec(room, now),
+        nextRoundIn: nextRoundInSec(room, now),
         roundWinners: room.roundWinners,
         shadowHuntWaiting: isShadowHuntWaiting(room),
         players: players.map(serializePlayer),
         bots: activeBots.map(serializeBot),
         monster: serializeMonster(room),
       });
+      } catch (err) {
+        // A bug in one room must not freeze every other room
+        console.error(`[tick] room ${room.id} error:`, err);
+      }
     }
   }, TICK_MS);
 
@@ -2354,5 +2547,12 @@ async function main() {
     console.log(`StarBraker server listening on port ${PORT}`);
   });
 }
+
+process.on('uncaughtException', (err) => {
+  console.error('[uncaughtException]', err);
+});
+process.on('unhandledRejection', (err) => {
+  console.error('[unhandledRejection]', err);
+});
 
 void main();

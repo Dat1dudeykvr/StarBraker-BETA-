@@ -21,6 +21,7 @@ import { RemotePlayerManager } from './remotePlayers';
 import { createProceduralTextures } from './textures';
 import {
   BotSnapshot,
+  formatRoundTime,
   GameMode,
   GORILLA_COLORS,
   HudSnapshot,
@@ -161,6 +162,10 @@ export class CanopyGameEngine {
   private desktopPoseAccum = 0;
   private tagsCount = 0;
   private roundTimeLeft = 150;
+  /** performance.now() moment the active round ends: the countdown runs off this wall clock, not frame deltas */
+  private roundDeadlineMs = 0;
+  /** performance.now() moment the next round starts (only meaningful while the round is over) */
+  private nextRoundDeadlineMs = 0;
   private roundStatus: 'active' | 'lava_win' | 'survivors_win' = 'active';
   private roundWinners: string[] = [];
   private wristWinnerNames: string[] = [];
@@ -629,6 +634,7 @@ export class CanopyGameEngine {
       totalOnlinePlayers?: number;
       roundStatus: 'active' | 'lava_win' | 'survivors_win';
       roundTimeLeft: number;
+      nextRoundIn?: number;
       roundWinners?: string[];
       shadowHuntWaiting?: boolean;
       players: RemotePlayerSnapshot[];
@@ -666,7 +672,7 @@ export class CanopyGameEngine {
 
       const prevStatus = this.roundStatus;
       this.roundStatus = data.roundStatus;
-      this.roundTimeLeft = data.roundTimeLeft;
+      this.setRoundClock(data.roundTimeLeft, data.nextRoundIn ?? 0, true);
       this.roundWinners = data.roundWinners ?? [];
 
       if (prevStatus === 'active' && data.roundStatus !== 'active') {
@@ -742,6 +748,8 @@ export class CanopyGameEngine {
           if (switchedRooms) {
             this.remotePlayers.clearAll();
             this.voiceChat.clearPeers();
+            // New room = new spawn, so nobody starts a room standing somewhere random from the last one
+            this.locomotion.reset(this.world.getSpawnPos(data.mode));
           }
           syncMultiplayerMatchState(data);
           this.setBanner(
@@ -799,7 +807,7 @@ export class CanopyGameEngine {
           this.playerCaught = false;
           this.applyModeVisuals(data.mode);
           this.roundStatus = data.roundStatus;
-          this.roundTimeLeft = data.roundTimeLeft;
+          this.setRoundClock(data.roundTimeLeft);
           this.roundWinners = [];
           if (data.monster) this.remoteMonster = data.monster;
           const hasTagBots = data.mode === 'tag';
@@ -819,13 +827,22 @@ export class CanopyGameEngine {
         onRoundReset: (data) => {
           if (this.mpConnected) {
             this.roundStatus = data.roundStatus;
-            this.roundTimeLeft = data.roundTimeLeft;
+            this.setRoundClock(data.roundTimeLeft);
             this.roundWinners = [];
             this.playerCaught = false;
             this.shadowHuntWaiting = Boolean(data.shadowHuntWaiting);
-            if (!this.playerIsLava) {
-              this.locomotion.reset(this.world.getSpawnPos(data.mode));
+            // Everyone starts a round back at spawn. (This used to skip anyone who was IT last round, so after
+            // "All Stars Tagged" nobody respawned.) The server names the new IT in its very next snapshot.
+            if (this.playerIsLava) {
+              this.playerIsLava = false;
+              setGorillaAppearance(
+                this.playerGorilla,
+                this.playerColorHex,
+                false,
+                data.mode === 'shadow_hunt',
+              );
             }
+            this.locomotion.reset(this.world.getSpawnPos(data.mode));
             this.setBanner(
               data.mode === 'shadow_hunt'
                 ? data.shadowHuntWaiting
@@ -1241,10 +1258,52 @@ export class CanopyGameEngine {
     this.playerGorilla.headGroup.visible = false;
   }
 
+  /**
+   * Sync the round countdown to a known value (from the server or a local round start).
+   * `soft` = a routine 20Hz server snapshot: nudge the clock toward the server's value instead of snapping to it,
+   * so network jitter never makes the displayed seconds flicker. Big differences still snap immediately.
+   */
+  private setRoundClock(timeLeftSec: number, nextRoundInSec = 0, soft = false) {
+    const nowMs = performance.now();
+    const t = Number.isFinite(timeLeftSec) ? Math.max(0, timeLeftSec) : 0;
+    const nextT = Number.isFinite(nextRoundInSec) ? Math.max(0, nextRoundInSec) : 0;
+    const softAnchor = (deadlineMs: number, targetSec: number) => {
+      const diff = targetSec - (deadlineMs - nowMs) / 1000;
+      if (!Number.isFinite(deadlineMs) || deadlineMs <= 0 || Math.abs(diff) > 0.35) {
+        return nowMs + targetSec * 1000;
+      }
+      return deadlineMs + diff * 100; // close 10% of the gap per snapshot
+    };
+    this.roundDeadlineMs =
+      soft && this.roundStatus === 'active' ? softAnchor(this.roundDeadlineMs, t) : nowMs + t * 1000;
+    this.nextRoundDeadlineMs =
+      soft && this.roundStatus !== 'active'
+        ? softAnchor(this.nextRoundDeadlineMs, nextT)
+        : nowMs + nextT * 1000;
+    this.roundTimeLeft =
+      this.roundStatus === 'active' ? Math.max(0, (this.roundDeadlineMs - nowMs) / 1000) : t;
+  }
+
+  /** Advance the countdown from the wall clock so it stays smooth and correct between server updates. */
+  private tickRoundClock() {
+    if (this.roundStatus === 'active') {
+      this.roundTimeLeft = Math.max(0, (this.roundDeadlineMs - performance.now()) / 1000);
+    }
+  }
+
+  /** Seconds until the next round starts while the current one is over (0 while a round is running). */
+  private getNextRoundIn(): number {
+    if (this.roundStatus === 'active') return 0;
+    if (this.mpConnected) {
+      return Math.max(0, (this.nextRoundDeadlineMs - performance.now()) / 1000);
+    }
+    return Math.max(0, this.roundResetDelay);
+  }
+
   private startRound(mode: GameMode) {
     this.tagsCount = 0;
-    this.roundTimeLeft = mode === 'shadow_hunt' ? 180 : 150;
     this.roundStatus = 'active';
+    this.setRoundClock(mode === 'shadow_hunt' ? 180 : 150);
     this.roundWinners = [];
     this.roundResetDelay = 0;
     this.playerCaught = false;
@@ -1926,15 +1985,16 @@ export class CanopyGameEngine {
         // Comp Tag has NO AI bots — waits cleanly for 2+ multiplayer players!
         this.bots.setVisible(false);
         this.roundStatus = 'active';
-        this.roundTimeLeft = 150;
+        this.setRoundClock(150);
       } else {
         // Shadow Hunt has NO AI — waits cleanly for 2+ multiplayer players!
         this.bots.setVisible(false);
         this.roundStatus = 'active';
-        this.roundTimeLeft = 180;
+        this.setRoundClock(180);
         this.shadowHuntWaiting = true;
       }
     } else {
+      this.tickRoundClock();
       if (this.mode === 'tag') {
         this.bots.syncServerBots(this.latestServerBots, dt);
       } else {
@@ -1984,6 +2044,7 @@ export class CanopyGameEngine {
         this.tooLoud,
         {
           timeLeftSec: this.roundTimeLeft,
+          nextRoundIn: this.getNextRoundIn(),
           survivorsLeft: survivors,
           totalPlayers: total,
           winnerNames: this.wristWinnerNames,
@@ -1997,8 +2058,11 @@ export class CanopyGameEngine {
       const totalOnlinePlayers = this.mpConnected
         ? Math.max(starsOnline, this.totalOnlinePlayers)
         : 1;
-      const sec = Math.max(0, Math.floor(this.roundTimeLeft));
-      const timeStr = `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
+      const nextRoundIn = this.getNextRoundIn();
+      const timeStr =
+        nextRoundIn > 0.05
+          ? `NEXT ROUND ${Math.ceil(nextRoundIn - 1e-6)}s`
+          : formatRoundTime(this.roundTimeLeft);
 
       const playersList = this.mpConnected
         ? this.mpRoster.map((p) => ({
@@ -2059,7 +2123,7 @@ export class CanopyGameEngine {
       return;
     }
 
-    this.roundTimeLeft = Math.max(0, this.roundTimeLeft - dt);
+    this.tickRoundClock();
 
     const tagDistSq = 1.25 * 1.25;
     for (let i = 0; i < this.bots.bots.length; i++) {

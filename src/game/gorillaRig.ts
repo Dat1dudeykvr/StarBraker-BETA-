@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GameMode, StarBadge, StarShirt } from './types';
+import { formatRoundTime, GameMode, StarBadge, StarShirt } from './types';
 
 export interface WristWatchDisplay {
   canvas: HTMLCanvasElement;
@@ -26,6 +26,7 @@ export interface GorillaRig {
   leftEyeMat: THREE.MeshStandardMaterial;
   rightEyeMat: THREE.MeshStandardMaterial;
   furMat: THREE.MeshStandardMaterial;
+  accentMat: THREE.MeshStandardMaterial;
   skinMat: THREE.MeshStandardMaterial;
   handMat: THREE.MeshStandardMaterial;
   lavaLight: THREE.PointLight | null;
@@ -245,6 +246,14 @@ export function createGorillaRig(
   pelvisCap.scale.set(1.1, 0.72, 0.9);
   pelvisCap.castShadow = true;
   torsoMesh.add(pelvisCap);
+
+  // Rounded hips: closes off the bottom of the torso (it used to end in a flat cut-off disc)
+  const hips = new THREE.Mesh(new THREE.IcosahedronGeometry(0.2, 0), furMat);
+  hips.position.set(0, -0.27, 0.01);
+  hips.scale.set(1.28, 0.78, 1.02);
+  hips.castShadow = true;
+  hips.receiveShadow = true;
+  bodyPivot.add(hips);
 
   // Sculpted pectoral chest plates + upper back trapezius ridge
   const chestGeo = new THREE.DodecahedronGeometry(0.225, 0);
@@ -629,6 +638,7 @@ export function createGorillaRig(
     leftEyeMat,
     rightEyeMat,
     furMat,
+    accentMat: furAccentMat,
     skinMat,
     handMat,
     lavaLight,
@@ -701,6 +711,7 @@ export function updateWristWatch(
   tooLoud = false,
   opts?: {
     timeLeftSec?: number;
+    nextRoundIn?: number;
     survivorsLeft?: number;
     totalPlayers?: number;
     winnerNames?: string[];
@@ -770,14 +781,23 @@ export function updateWristWatch(
 
   // Top-left: Live Countdown Timer (2:30 Tag / Comp Tag, 3:00 Shadow Hunt) | Top-right: People Left
   const defaultSec = isTagLike ? 150 : 180;
-  const sec = Math.max(0, Math.floor(opts?.timeLeftSec ?? defaultSec));
-  const tStr = `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
+  const timeSec = opts?.timeLeftSec ?? defaultSec;
+  const sec = Math.max(0, Math.ceil(timeSec - 1e-6));
+  const nextIn = opts?.nextRoundIn ?? 0;
+  const tStr = formatRoundTime(timeSec);
   const leftCount = opts?.survivorsLeft ?? 0;
 
-  ctx.fillStyle = sec <= 15 ? '#fca5a5' : '#fbbf24';
-  ctx.font = 'bold 24px monospace';
   ctx.textAlign = 'left';
-  ctx.fillText(tStr, 14, 31);
+  if (nextIn > 0.05) {
+    // Round is over: show the real countdown to the next round instead of a frozen/running timer
+    ctx.fillStyle = '#93c5fd';
+    ctx.font = 'bold 19px monospace';
+    ctx.fillText(`NEXT ${Math.ceil(nextIn - 1e-6)}s`, 14, 30);
+  } else {
+    ctx.fillStyle = sec <= 15 ? '#fca5a5' : '#fbbf24';
+    ctx.font = 'bold 24px monospace';
+    ctx.fillText(tStr, 14, 31);
+  }
 
   ctx.fillStyle = leftCount <= 2 ? '#fb923c' : '#6ee7b7';
   ctx.font = 'bold 18px monospace';
@@ -857,6 +877,10 @@ export function setGorillaAppearance(
     rig.furMat.emissive.setHex(0x3a050d);
     rig.furMat.emissiveIntensity = 0.55;
 
+    rig.accentMat.color.setHex(0x16090f);
+    rig.accentMat.emissive.setHex(0x4a0610);
+    rig.accentMat.emissiveIntensity = 0.5;
+
     rig.skinMat.color.setHex(0x050204);
     rig.skinMat.emissive.setHex(0x7f1d1d);
     rig.skinMat.emissiveIntensity = 0.45;
@@ -881,6 +905,10 @@ export function setGorillaAppearance(
     rig.furMat.emissive.setHex(0xc93b08);
     rig.furMat.emissiveIntensity = 0.6;
 
+    rig.accentMat.color.setHex(0xb83a0b);
+    rig.accentMat.emissive.setHex(0xc93b08);
+    rig.accentMat.emissiveIntensity = 0.5;
+
     rig.skinMat.color.setHex(0x30140a);
     rig.skinMat.emissive.setHex(0x7c2d12);
     rig.skinMat.emissiveIntensity = 0.45;
@@ -904,6 +932,10 @@ export function setGorillaAppearance(
     rig.furMat.color.setHex(baseColorHex);
     rig.furMat.emissive.setHex(0x000000);
     rig.furMat.emissiveIntensity = 0;
+
+    rig.accentMat.color.setHex(baseColorHex);
+    rig.accentMat.emissive.setHex(0x000000);
+    rig.accentMat.emissiveIntensity = 0;
 
     rig.skinMat.color.setHex(0x20242c);
     rig.skinMat.emissive.setHex(0x000000);

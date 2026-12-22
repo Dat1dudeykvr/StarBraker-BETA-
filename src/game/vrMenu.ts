@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {
+  formatRoundTime,
   GameMode,
   hexToRgb10,
   HudSnapshot,
@@ -330,8 +331,7 @@ export class StartMenu3D {
     const badgeTag = `${state.badge === 'admin' ? '[AdMiN] ' : ''}${state.betaBadge ? '[BETA] ' : ''}`;
     ctx.fillText(`${badgeTag}${state.vrUsername}`, 732, 48);
 
-    const sec = Math.max(0, Math.floor(state.roundTimeLeft));
-    const tStr = `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
+    const tStr = formatRoundTime(state.roundTimeLeft);
     const modeLabel =
       state.mode === 'shadow_hunt'
         ? 'SHADOW HUNT'

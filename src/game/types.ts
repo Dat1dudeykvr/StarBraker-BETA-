@@ -2,6 +2,15 @@ import * as THREE from 'three';
 
 export type GameMode = 'tag' | 'comp_tag' | 'shadow_hunt';
 
+/**
+ * Formats a countdown as m:ss. Rounds UP so a fresh 150s round reads 2:30 (not 2:29)
+ * and 0:00 only shows once the round has really ended.
+ */
+export function formatRoundTime(sec: number): string {
+  const total = Math.max(0, Math.ceil((Number.isFinite(sec) ? sec : 0) - 1e-6));
+  return `${Math.floor(total / 60)}:${(total % 60).toString().padStart(2, '0')}`;
+}
+
 export type CameraViewMode = 'first_person' | 'third_person';
 
 export type LocomotionStyle = 'gorilla_pure';

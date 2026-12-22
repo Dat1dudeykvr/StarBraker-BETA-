@@ -19,7 +19,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { GameMode, hexToRgb10, HudSnapshot } from '../game/types';
+import { formatRoundTime, GameMode, hexToRgb10, HudSnapshot } from '../game/types';
 
 interface GameHudProps {
   hud: HudSnapshot;
@@ -159,12 +159,7 @@ export const GameHud: React.FC<GameHudProps> = ({
     }
   };
 
-  const formatTime = (sec: number) => {
-    const s = Math.max(0, sec);
-    const m = Math.floor(s / 60);
-    const rem = Math.floor(s % 60);
-    return `${m}:${rem.toString().padStart(2, '0')}`;
-  };
+  const formatTime = formatRoundTime;
 
   const modeTitle =
     hud.mode === 'shadow_hunt'
